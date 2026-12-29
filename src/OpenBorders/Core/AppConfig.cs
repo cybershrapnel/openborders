@@ -1,0 +1,158 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace OpenBorders.Core;
+
+public enum NeighborSide
+{
+    Left = 0,
+    Right = 1,
+    Up = 2,
+    Down = 3,
+}
+
+/// <summary>One configured neighbor machine in the grid.</summary>
+public sealed class NeighborConfig
+{
+    public NeighborSide Side { get; set; }
+    /// <summary>Machine id 1..254, unique across the whole grid.</summary>
+    public uint MachineId { get; set; }
+    /// <summary>IP address or DNS/NetBIOS name of the neighbor.</summary>
+    public string Host { get; set; } = "";
+    /// <summary>Display name (informational; the real name comes from the handshake).</summary>
+    public string Name { get; set; } = "";
+    /// <summary>Optional per-neighbor port override (0 = use the grid-wide port).
+    /// Only needed for unusual setups; the normal case is one port for all machines.</summary>
+    public uint Port { get; set; }
+
+    public bool IsConfigured => MachineId != 0 && Host.Trim().Length > 0;
+}
+
+/// <summary>
+/// Persistent configuration, stored as JSON in %APPDATA%\OpenBorders\config.json.
+/// (The original MWB keeps its settings in HKCU\SOFTWARE\Microsoft\MouseWithoutBorders;
+/// we use a plain file so the whole setup can be backed up, copied, or diffed.)
+/// </summary>
+public sealed class AppConfig
+{
+    public const int DefaultPort = 15200; // chosen to avoid clashing with the real MWB's 15100/15101
+    public const int MinPort = 1024;
+    public const int MaxPort = 65535;
+
+    public uint MachineId { get; set; } = 1;
+    public string MachineName { get; set; } = Environment.MachineName;
+    public int Port { get; set; } = DefaultPort;
+    /// <summary>The shared security key. Same value on every machine in the grid.</summary>
+    public string Key { get; set; } = "";
+    public bool ShareClipboard { get; set; } = true;
+    public bool FirstRun { get; set; } = true;
+    public List<NeighborConfig> Neighbors { get; set; } = new();
+
+    public static string ConfigPath
+    {
+        get
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "OpenBorders");
+            return Path.Combine(dir, "config.json");
+        }
+    }
+
+    public static AppConfig Load()
+    {
+        try
+        {
+            if (File.Exists(ConfigPath))
+            {
+                string json = File.ReadAllText(ConfigPath);
+                AppConfig? cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
+                if (cfg != null) return cfg;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            Log($"config load failed ({ex.Message}); using defaults");
+        }
+        AppConfig fresh = new();
+        fresh.MachineName = Environment.MachineName;
+        fresh.Key = GenerateKey();
+        return fresh;
+    }
+
+    public void Save()
+    {
+        string? dir = Path.GetDirectoryName(ConfigPath);
+        Directory.CreateDirectory(dir!);
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, JsonOptions));
+    }
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
+    /// <summary>Generate a 20-char key from unambiguous character sets
+    /// (no 0/O, 1/l/I, no quotes) so it can be read aloud or typed by hand —
+    /// same idea as the original MWB's key generator.</summary>
+    public static string GenerateKey()
+    {
+        const string Lower = "abcdefghjkmnpqrstuvxyz";
+        const string Upper = "ABCDEFGHJKMNPQRSTUVXYZ";
+        const string Digits = "23456789";
+        const string Symbols = "~!@#$%^*()_-+=:;<,>.?/";
+        const string All = Lower + Upper + Digits + Symbols;
+        Span<char> chars = stackalloc char[20];
+        // Guarantee at least one of each class, then fill randomly.
+        chars[0] = Lower[Random.Shared.Next(Lower.Length)];
+        chars[1] = Upper[Random.Shared.Next(Upper.Length)];
+        chars[2] = Digits[Random.Shared.Next(Digits.Length)];
+        chars[3] = Symbols[Random.Shared.Next(Symbols.Length)];
+        for (int i = 4; i < 20; i++)
+            chars[i] = All[Random.Shared.Next(All.Length)];
+        return new string(chars);
+    }
+
+    /// <summary>Validate the whole grid config. Returns list of human-readable
+    /// problems (empty = ok). Shown in the setup UI and the tray tooltip.</summary>
+    public List<string> Validate()
+    {
+        List<string> problems = new();
+        if (MachineId == 0 || MachineId > 254)
+            problems.Add("This machine's id must be between 1 and 254.");
+        if (Port < MinPort || Port > MaxPort)
+            problems.Add($"Port must be between {MinPort} and {MaxPort}.");
+        if (string.IsNullOrWhiteSpace(Key) || Key.Length < 12)
+            problems.Add("The security key must be at least 12 characters (same on every machine).");
+        if (string.IsNullOrWhiteSpace(MachineName))
+            problems.Add("This machine needs a name.");
+
+        var seenIds = new HashSet<uint> { MachineId };
+        var seenSides = new HashSet<NeighborSide>();
+        foreach (NeighborConfig n in Neighbors.Where(n => n.IsConfigured))
+        {
+            if (n.MachineId == 0 || n.MachineId > 254)
+                problems.Add($"Neighbor '{n.Name}' has an invalid machine id.");
+            else if (!seenIds.Add(n.MachineId))
+                problems.Add($"Machine id {n.MachineId} is used by more than one machine in the grid.");
+            if (!seenSides.Add(n.Side))
+                problems.Add($"Two neighbors are assigned to the {n.Side} side. Each side takes one machine.");
+            if (n.Host.Trim().Length == 0)
+                problems.Add($"Neighbor '{n.Name}' has no host (IP or name).");
+        }
+        return problems;
+    }
+
+    private static void Log(string msg)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(ConfigPath)!;
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "openborders.log"),
+                $"{DateTime.UtcNow:O} {msg}{Environment.NewLine}");
+        }
+        catch { /* logging must never crash the app */ }
+    }
+}

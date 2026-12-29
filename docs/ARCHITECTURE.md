@@ -1,0 +1,198 @@
+# OpenBorders Architecture
+
+How the pieces fit, where threads live, and how the focus state machine works.
+Read `PROTOCOL.md` first for the wire contract and `RE-FINDINGS.md` for what
+the original MWB does (and why we differ in places).
+
+## 1. Process & thread model
+
+One process, one tray app. Five kinds of execution context:
+
+```
+┌────────────────────────── OpenBorders.exe ──────────────────────────┐
+│                                                                     │
+│  MAIN STA THREAD (UI)                                               │
+│   Program.cs → Application.Run(TrayApp)                             │
+│   • NotifyIcon + context menu, SetupForm wizard                     │
+│   • owns Session; rebuilds it on config change                      │
+│                                                                     │
+│  MESH THREADS (one per PeerLink, background)                        │
+│   Net/PeerLink.cs receive loops: read frame → decrypt → dispatch    │
+│   Net/Mesh.cs: listener (accept) + dial/retry + 2s heartbeat timer  │
+│   • packets are routed to Session.OnPacket                          │
+│                                                                     │
+│  INPUT HOOK THREADS (Windows installs LL hooks on the UI thread;    │
+│   callbacks arrive on the UI thread's message pump)                 │
+│   Input/InputHooks.cs: WH_MOUSE_LL + WH_KEYBOARD_LL                 │
+│   • Owner mode: watch cursor for edge handoff, pass input through   │
+│   • Driven mode: suppress local input, forward to the driver        │
+│                                                                     │
+│  CLIPBOARD STA THREAD (Core/ClipboardSync.cs)                       │
+│   • polls local clipboard every 350 ms (all Clipboard COM here)     │
+│   • drains an action queue: remote applies, self-test pushes        │
+│                                                                     │
+│  INJECTION (Injector.cs) — called FROM whatever thread received a   │
+│   remote input packet; SendInput is thread-safe. Echo suppression   │
+│   uses dwExtraInfo = "OBMK" marker, checked in the hooks.           │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+Why the clipboard gets its own STA thread: `System.Windows.Forms.Clipboard`
+requires STA, and tying it to the UI thread made the class untestable
+headless (no `SynchronizationContext` under `Application.Run`-less tests →
+posted applies silently vanished — a real bug found by the self-test). One
+dedicated STA thread with its own queue works identically in every context.
+It *polls* instead of using an `AddClipboardFormatListener` window because
+the window approach failed to create in the headless context (RegisterClassEx
+error 87) and polling has zero Win32 surface. Upgrade path documented in the
+class header.
+
+## 2. Component map
+
+| Component | File | Responsibility |
+|---|---|---|
+| `Program` | `Program.cs` | entry; `--selftest`; single-instance mutex per port; first-run → wizard; else tray |
+| `TrayApp` | `Ui/TrayApp.cs` | notify icon, menu (status, switch-to, All-mode, clipboard toggle, setup, exit); 1 s UI refresh; rebuilds Session on config save |
+| `SetupForm` | `Ui/SetupForm.cs` | wizard: this machine (name/id/port/key/clipboard) + 4 side slots; validates via `AppConfig.Validate()` |
+| `AppConfig` | `Core/AppConfig.cs` | JSON config at `%APPDATA%\OpenBorders\config.json`; key generator; validation |
+| `Session` | `Core/Session.cs` | **the brain**: focus state machine, packet dispatch, edge handoff, hotkey actions, chaining |
+| `Mesh` | `Net/Mesh.cs` | listener + per-neighbor links, dial/retry backoff, heartbeats, dead-peer detection, routing (unicast + `All`) |
+| `PeerLink` | `Net/PeerLink.cs` | one TCP peer: framing, Hello/HelloAck key proof, encrypt/decrypt, background receive loop |
+| `CryptoSession` | `Protocol/CryptoSession.cs` | PBKDF2 key, AES-256-GCM per-packet nonce (prefix‖counter), header-as-AAD |
+| `Packet` | `Protocol/Packet.cs` | 24 B header (de)serialization, per-type payload fields, MouseEvents flags |
+| `ClipboardSync` | `Core/ClipboardSync.cs` | announce→request→chunk→end; SHA-256 echo guards; STA poll thread |
+| `InputHooks` | `Input/InputHooks.cs` | LL mouse+keyboard hooks; focus-mode gating; edge detection; hotkey table |
+| `Injector` | `Input/Injector.cs` | byte-built SendInput buffers (x64 layout!); "OBMK" echo marker |
+| `Native` | `Input/Native.cs` | P/Invoke surface + struct layouts |
+| `SelfTest` | `SelfTest.cs` | two-session end-to-end test (see README table) |
+
+## 3. Focus state machine (Session)
+
+The core concept: exactly one machine *drives* each machine's input, or none.
+
+State per machine:
+
+- `_controlledBy` — 0 = free (I own my input); otherwise the machine id
+  driving me.
+- `_allMode` / `_allHost` — ALL-mode: my input is broadcast to *everyone*
+  (Ctrl×4), with one designated host.
+
+Focus modes (`InputHooks.FocusMode`):
+
+| Mode | When | Hook behavior |
+|---|---|---|
+| `Owner` | nobody drives me | pass input through; watch cursor for edge handoff; hotkeys local |
+| `Driven` | `_controlledBy = X` | suppress all local input; forward every event to X |
+| `AllHost` | ALL-mode on, I'm the host | pass through + broadcast my input to all peers |
+| `AllPeer` | ALL-mode on, I'm not host | suppress + forward (my input goes to the host who rebroadcasts) |
+
+### Handoff flows
+
+**Edge handoff** (cursor pushed off a screen edge while Owner):
+
+```
+A (owner)                        B (neighbor on that side)
+   │ cursor crosses edge            │
+   │ FocusGrant(to=B, landX, landY) │   PA/PB = landing ratios (0..1000)
+   │ ─────────────────────────────▶ │
+   │                                │ park-check, then:
+   │                                │  inject absolute move to landing spot
+   │                                │  FocusAck(ok) ─────────────▶ A
+   │ FocusAck received:             │
+   │  A: _controlledBy = B          │
+   │  A: park cursor (hide, center) │
+   │  A: Yield ────────────────────▶ B   (B: stop treating A as target)
+   │  A: OwnerTook broadcast ──────▶ all (UI/tray update everywhere)
+```
+
+If B refuses (`FocusAck(ok=false)` / `Busy`), A stays owner.
+
+**Hotkey handoff** — `Ctrl+Alt+F1..F4` (slots in Side order Left/Right/Up/Down)
+or tray "Switch to": same FocusGrant flow, addressed to a specific neighbor
+(`Session.RequestFocusTo(id)`), no edge detection involved.
+
+**Take-back** — on the driven machine, moving the cursor back across the edge
+toward the owner (or `Win+L` = TakeBackAndLock: regain focus then lock
+locally) reverses the flow: `FocusGrant` back, `Yield`, `OwnerTook`.
+
+**Chaining (relay)** — if the machine at the far edge has *its own* neighbor
+beyond it (the grid is a chain/ring, not a star), the grant is relayed:
+B forwards the FocusGrant toward C and parks; C lands the cursor. Implemented
+via "relay parking" in `Session` (the middle machine briefly becomes both
+driver and relay). MWB calls this the `nextMachine` chain — same idea.
+
+**ALL-mode** (Ctrl×4): `OwnerAll(PData=1)` broadcast; every machine's hooks
+switch to AllHost/AllPeer; input becomes normalized-absolute broadcasts so
+all cursors land proportionally. Ctrl×4 again (or `OwnerAll(PData=0)`) exits.
+Input acceptance rule: in ALL-mode only the host forwards; otherwise **any
+key-authenticated peer** may drive me (multiple simultaneous drivers =
+"stacked control", last-writer-wins per event).
+
+### Echo suppression
+
+Injected events re-enter our own LL hooks. MWB uses a `RealData` bool; we use
+`dwExtraInfo = 0x4F424D4B` ("OBMK") stamped on every injection and checked in
+the hook prologue — robust across threads (a bool races when injection happens
+on a mesh thread while the hook runs on the UI thread).
+
+## 4. Networking layer
+
+- `Mesh.Start()`: opens the listener on the grid port; for each configured
+  neighbor applies the dial rule (lower id dials). Failed dials retry with
+  backoff, guarded by a `_dialing` set (no double-scheduling).
+- `PeerLink`: after Hello/HelloAck, a background loop reads
+  `[u32 BE len][frame]`, decrypts, and raises `PacketReceived`. Any GCM
+  failure ⇒ link dead ⇒ Mesh marks the peer down and reschedules the dialer.
+- Heartbeats every 2 s (`Heartbeat` packet); a peer silent past the timeout
+  is declared down (focus is released by the *driver* side, which notices the
+  link loss and reverts to Owner — see `OnNeighborChanged`).
+- Routing: `Session.TrySend` unicasts to a specific id or broadcasts to all
+  live links (`MachineIds.All` semantics live in `Mesh.Route`: deliver when
+  `des == me || des == All`).
+
+## 5. Input pipeline (driven machine)
+
+```
+remote InputMouse/InputKey packet
+  → mesh thread → Session.HandleInputMouse/Key
+      • bit-test dispatch on MouseEvents flags (NEVER exact-match — see
+        PROTOCOL.md §6; combined Move|Relative = 0x10001)
+      • relative move → Injector.MoveRelative(dx,dy)
+      • absolute move → map 0..65535 → own virtual screen → MoveAbsolute
+      • buttons/wheel/X → Injector.LeftDown/... /Wheel/XButton
+      • keys → Injector.Key(vk, scan, keyFlags)
+  → SendInput with dwExtraInfo="OBMK"
+  → our own LL hook sees it → marker check → pass through (no forward loop)
+```
+
+Receiver-side keyboard: the *owner* injects keys it received from the driver;
+`Injector.ReleaseAll()` runs on focus changes so a held key can't get stuck
+(the classic MWB bug class — we release Ctrl/Alt/Win/Shift/Lock states on
+handoff).
+
+## 6. x64 SendInput layout (Injector.cs / Native.cs)
+
+The build is x64; the classic x86 offsets (union at 4) are WRONG here:
+
+```
+INPUT (40 bytes):  type u32 @0, pad, union @8
+MOUSEINPUT: dx@8 dy@12 mouseData@16 flags@20 time@24 dwExtraInfo@32  (not 28!)
+KEYBDINPUT: wVk@8 wScan@10 dwFlags@12 time@16 dwExtraInfo@24
+```
+
+Buffers are built byte-by-byte with `BinaryPrimitives` — no struct marshaling
+surprises. If you ever touch these offsets, re-run self-test step 3/4 first;
+they fail loudly (cursor doesn't move / no key) rather than corrupting.
+
+## 7. Config & lifecycle
+
+- Config: `%APPDATA%\OpenBorders\config.json` (JSON, indented; enum strings).
+  The whole grid setup is one file — copy it to seed another machine, then
+  change only `MachineId`/`MachineName`.
+- Log: `%APPDATA%\OpenBorders\openborders.log` (append-only; timestamps UTC;
+  logging must never throw — every call site is try/catch-wrapped).
+- Single instance: mutex `OpenBorders-Grid-{port}` (per port so the
+  self-test's two sessions coexist).
+- First run (`FirstRun=true` or no config): wizard → save → tray.
+- Config change from the wizard: TrayApp tears down the Session (Stop: Bye to
+  peers, uninstall hooks, stop clipboard thread, close links) and rebuilds.

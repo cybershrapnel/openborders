@@ -1,0 +1,901 @@
+using OpenBorders.Input;
+using OpenBorders.Net;
+using OpenBorders.Protocol;
+
+namespace OpenBorders.Core;
+
+/// <summary>
+/// The brain: wires input capture (hooks) to the mesh (network) to injection,
+/// and owns the focus-handoff state machine.
+///
+/// State model (see docs/ARCHITECTURE.md for the full picture):
+///   _controlledBy  0        = this machine is FREE: local input is native,
+///                             edge detection is armed, grants can be sent.
+///                  X (id)   = this machine is DRIVEN by X: local input is
+///                             suppressed and forwarded to X; X's packets are
+///                             injected here.
+///   _allMode       ALL-mode is a separate global state (OwnerAll broadcast);
+///                     the host broadcasts native input, peers inject it.
+///   Handoff flow   A (free) sends FocusGrant(B, landing) -> B injects its
+///                 cursor at the landing spot, replies FocusAck, broadcasts
+///                 OwnerTook(B) -> A sets _controlledBy=B and parks its
+///                 (hidden) cursor. From then on A's physical input drives B.
+///   Chain flow     B (free, cursor being injected by A) reaches B's own edge:
+///                 B sends FocusGrant(C) + Yield(A stays routed via OwnerTook);
+///                 C acks -> A re-targets _controlledBy=C (OwnerTook), B parks.
+///   Take-back      Win+L / hotkeys on a driven machine are purely local:
+///                 drop _controlledBy, unpark, re-inject the key. Yield tells
+///                 the old target to park its now-stale cursor.
+///
+/// Threading: hooks fire on the UI thread; packets arrive on mesh receive
+/// threads. All state mutations go through _stateLock; injection itself is
+/// lock-protected inside Injector.
+/// </summary>
+public sealed class Session : IInputSink
+{
+    private readonly AppConfig _cfg;
+    private readonly object _stateLock = new();
+
+    private Mesh? _mesh;
+    private ClipboardSync? _clipboard;
+    private bool _clipboardPolling = true;
+
+    /// <summary>Enable/disable the clipboard poll loop (self-test turns it
+    /// off so synthetic pushes aren't overwritten by real-clipboard reads).
+    /// Safe to call before or after Start().</summary>
+    public void SetClipboardPolling(bool on)
+    {
+        _clipboardPolling = on;
+        if (_clipboard != null) _clipboard.PollingEnabled = on;
+    }
+
+    // ---- focus state ----
+    private uint _controlledBy;            // 0 = free; else machine id driving me
+    private uint _pendingGrantTarget;      // awaiting FocusAck from this id
+    private long _lastHandoffMs;           // global handoff debounce
+    private bool _allMode;
+    private uint _allHost;                 // machine id hosting ALL mode
+    private bool _cursorParked;
+    private bool _relayParking;            // set when a chaining grant is in flight
+
+    // ---- movement tracking ----
+    private int _lastForwardX = -1, _lastForwardY = -1;   // driven-mode delta base
+    private int _lastLocalX = -1, _lastLocalY = -1;       // free-mode move tracking
+    private NeighborSide _suppressSide = (NeighborSide)(-1); // hysteresis after landing
+    private int _suppressAnchorX, _suppressAnchorY;
+
+    public event Action? StatusChanged;
+    public event Action? SettingsToggleRequested;
+    public event Action? QuitRequested;
+    /// <summary>Self-test hook: fired after every injected mouse event.</summary>
+    public event Action<MouseEvents, int, int>? InjectedMouse;
+
+    public Session(AppConfig cfg)
+    {
+        _cfg = cfg;
+    }
+
+    public uint MyMachineId => _cfg.MachineId;
+
+    // ------------------------------------------------------------------
+    // Lifecycle
+    // ------------------------------------------------------------------
+
+    /// <summary>Must be called on the UI thread (hook installation requires
+    /// the thread's message pump). Pass installInputHooks:false for headless
+    /// scenarios (self-test) where no global hooks should be grabbed.</summary>
+    public void Start(bool installInputHooks = true)
+    {
+        _mesh = new Mesh(_cfg);
+        _mesh.PacketReceived += OnPacket;
+        _mesh.NeighborChanged += OnNeighborChanged;
+        _mesh.StatusChanged += () => StatusChanged?.Invoke();
+        _mesh.Start();
+
+        _clipboard = new ClipboardSync(_cfg, this) { PollingEnabled = _clipboardPolling };
+
+        if (installInputHooks)
+            InputHooks.Install(this);
+
+        if (_cfg.ShareClipboard)
+            _clipboard.Start();
+
+        Log($"session started: id={_cfg.MachineId} name={_cfg.MachineName} port={_cfg.Port} hooks={installInputHooks}");
+    }
+
+    public void Stop()
+    {
+        try { _clipboard?.Stop(); } catch { }
+        try { InputHooks.Uninstall(); } catch { }
+        try
+        {
+            // Tell peers we're going away so they regain focus cleanly.
+            _mesh?.SendToAll(Packet.Create(PacketType.Bye, _cfg.MachineId, MachineIds.All));
+        }
+        catch { }
+        try { _mesh?.Dispose(); } catch { }
+    }
+
+    // ------------------------------------------------------------------
+    // IInputSink — called from the hooks (UI thread)
+    // ------------------------------------------------------------------
+
+    public FocusMode FocusMode
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                if (_allMode)
+                    return _allHost == _cfg.MachineId ? FocusMode.AllHost : FocusMode.AllPeer;
+                return _controlledBy != 0 ? FocusMode.Driven : FocusMode.Owner;
+            }
+        }
+    }
+
+    public void OnLocalMouseMove(int x, int y)
+    {
+        lock (_stateLock)
+        {
+            if (_allMode) { _lastLocalX = x; _lastLocalY = y; return; } // edge switching disabled in ALL mode
+            if (_controlledBy != 0) return; // driven: no edge detection here
+
+            // Hysteresis: after a landing/handoff, don't re-trigger the same
+            // side until the cursor has moved 64px back inside.
+            if (_suppressSide != (NeighborSide)(-1))
+            {
+                int dx = Math.Abs(x - _suppressAnchorX);
+                int dy = Math.Abs(y - _suppressAnchorY);
+                if (dx > 64 || dy > 64)
+                    _suppressSide = (NeighborSide)(-1);
+            }
+
+            TryEdgeHandoff(x, y, _lastLocalX, _lastLocalY);
+            _lastLocalX = x;
+            _lastLocalY = y;
+        }
+    }
+
+    public void OnMouseEventForward(MouseEvents ev, int wheelData, int cursorX, int cursorY)
+    {
+        uint target;
+        lock (_stateLock)
+        {
+            if (_allMode)
+            {
+                if (_allHost != _cfg.MachineId) return; // peers don't forward
+                target = MachineIds.All;
+            }
+            else
+            {
+                if (_controlledBy == 0) return; // free machine: input stays local
+                target = _controlledBy;
+            }
+
+            if (ev == MouseEvents.Move)
+            {
+                // Relative deltas keep the remote cursor 1:1 with the physical
+                // mouse regardless of resolution differences. The delta base is
+                // re-seeded whenever focus changes (see ParkCursor/Unpark).
+                if (_lastForwardX < 0) { _lastForwardX = cursorX; _lastForwardY = cursorY; }
+                int dx = cursorX - _lastForwardX;
+                int dy = cursorY - _lastForwardY;
+                _lastForwardX = cursorX;
+                _lastForwardY = cursorY;
+                if (dx == 0 && dy == 0) return;
+                SendMouse(target, (int)(MouseEvents.Move | MouseEvents.Relative), 0, dx, dy);
+                return;
+            }
+        }
+        SendMouse(target, (int)ev, wheelData, 0, 0);
+    }
+
+    public void OnKeyEventForward(ushort vk, ushort scan, byte keyFlags)
+    {
+        uint target;
+        lock (_stateLock)
+        {
+            if (_allMode)
+            {
+                if (_allHost != _cfg.MachineId) return;
+                target = MachineIds.All;
+            }
+            else
+            {
+                if (_controlledBy == 0) return;
+                target = _controlledBy;
+            }
+        }
+        Packet p = Packet.Create(PacketType.InputKey, _cfg.MachineId, target);
+        p.VK = vk;
+        p.Scan = scan;
+        p.KeyFlags = keyFlags;
+        TrySend(p, target);
+    }
+
+    public void OnHotkey(HotkeyAction action, int param)
+    {
+        switch (action)
+        {
+            case HotkeyAction.SwitchToNeighbor:
+                HandleSwitchToNeighborSlot(param);
+                break;
+            case HotkeyAction.ToggleAllMode:
+                HandleToggleAllMode();
+                break;
+            case HotkeyAction.ToggleSettings:
+                SettingsToggleRequested?.Invoke();
+                break;
+            case HotkeyAction.Quit:
+                QuitRequested?.Invoke();
+                break;
+            case HotkeyAction.TakeBackAndLock:
+                HandleTakeBackAndLock();
+                break;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Packet handling (mesh receive threads)
+    // ------------------------------------------------------------------
+
+    private void OnPacket(Packet p)
+    {
+        switch (p.Type)
+        {
+            case PacketType.InputMouse: HandleInputMouse(p); break;
+            case PacketType.InputKey: HandleInputKey(p); break;
+            case PacketType.FocusGrant: HandleFocusGrant(p); break;
+            case PacketType.FocusAck: HandleFocusAck(p); break;
+            case PacketType.OwnerTook: HandleOwnerTook(p); break;
+            case PacketType.Yield: HandleYield(p); break;
+            case PacketType.OwnerAll: HandleOwnerAll(p); break;
+            case PacketType.Bye:
+                // Peer going away: if it was driving me, take back control.
+                lock (_stateLock)
+                {
+                    if (_controlledBy == p.Src)
+                    {
+                        _controlledBy = 0;
+                        UnparkCursorLocked();
+                        Log($"driver {p.Src} said bye; focus reclaimed locally");
+                    }
+                }
+                break;
+            case PacketType.Error:
+                Log($"peer {p.Src} error code {p.ErrorCode}");
+                break;
+            default:
+                _clipboard?.HandlePacket(p);
+                break;
+        }
+    }
+
+    private void HandleInputMouse(Packet p)
+    {
+        // Acceptance rule: in ALL mode, only the host's broadcasts are real.
+        // Otherwise any peer's input is accepted — peers are key-authenticated,
+        // and a machine only ever receives input from machines that declared it
+        // as their driver (_controlledBy), so "any peer" is exactly the right
+        // set. (Multiple simultaneous drivers = "stacked control", a feature.)
+        lock (_stateLock)
+        {
+            if (_allMode && _allHost != p.Src) return;
+        }
+
+        // NOTE: Move arrives with modifier flags (Move|Relative or Move|Absolute),
+        // so this CANNOT be an exact-match switch on the enum — test bits instead.
+        uint flags = p.PEvent;
+        if ((flags & (int)MouseEvents.Move) != 0)
+        {
+            if ((flags & (int)MouseEvents.Relative) != 0)
+            {
+                Injector.MoveRelative(p.PA, p.PB);
+                TrackInjectedRelative(p.PA, p.PB);
+            }
+            else
+            {
+                Injector.MoveAbsolute(p.PA, p.PB); // PA/PB normalized 0..65535
+                TrackInjectedAbsolute(p.PA, p.PB);
+            }
+            InjectedMouse?.Invoke((MouseEvents)flags, p.PA, p.PB);
+        }
+        else
+        {
+            MouseEvents ev = (MouseEvents)flags;
+            switch (ev)
+            {
+                case MouseEvents.LeftDown: Injector.LeftDown(); break;
+                case MouseEvents.LeftUp: Injector.LeftUp(); break;
+                case MouseEvents.RightDown: Injector.RightDown(); break;
+                case MouseEvents.RightUp: Injector.RightUp(); break;
+                case MouseEvents.MiddleDown: Injector.MiddleDown(); break;
+                case MouseEvents.MiddleUp: Injector.MiddleUp(); break;
+                case MouseEvents.Wheel: Injector.Wheel(p.PData); break;
+                case MouseEvents.XDown: Injector.XButton(true, Math.Abs(p.PData) == 2 ? 2 : 1); break;
+                case MouseEvents.XUp: Injector.XButton(false, Math.Abs(p.PData) == 2 ? 2 : 1); break;
+            }
+            if (ev != MouseEvents.None)
+                InjectedMouse?.Invoke(ev, p.PData, 0);
+        }
+
+        // Chain handoff: after moving the (injected) cursor, check whether it
+        // reached one of MY edges toward a neighbor — if so, pass focus along.
+        CheckChainedEdge();
+    }
+
+    private void HandleInputKey(Packet p)
+    {
+        lock (_stateLock)
+        {
+            if (_allMode && _allHost != p.Src) return;
+        }
+        Injector.Key(p.VK, p.Scan, p.KeyFlags);
+        InjectedMouse?.Invoke(MouseEvents.None, 0, p.VK); // reused as "key injected" signal for self-test
+    }
+
+    private void HandleFocusGrant(Packet p)
+    {
+        // p.Src offers focus to ME: I take it, land my cursor, ack, broadcast.
+        lock (_stateLock)
+        {
+            if (_allMode)
+            {
+                SendFocusAck(p.Src, ok: false); // ALL mode exits explicitly via hotkey
+                return;
+            }
+
+            // Land the cursor at the requested ratios on MY desktop.
+            Native.RECT d = Native.GetVirtualDesktopBounds();
+            int landX = d.left + (int)((long)p.PA * (d.right - d.left) / 65535);
+            int landY = d.top + (int)((long)p.PB * (d.bottom - d.top) / 65535);
+            int normX = (int)((long)(landX - d.left) * 65535 / Math.Max(1, d.right - d.left));
+            int normY = (int)((long)(landY - d.top) * 65535 / Math.Max(1, d.bottom - d.top));
+            Injector.MoveAbsolute(normX, normY);
+            InjectedMouse?.Invoke(MouseEvents.Move | MouseEvents.Absolute, normX, normY);
+            _lastLocalX = landX;
+            _lastLocalY = landY;
+
+            // Arm hysteresis so the landing edge doesn't instantly re-trigger.
+            ArmHysteresisForLanding(landX, landY);
+
+            SendFocusAck(p.Src, ok: true);
+            BroadcastOwnerTook();
+            Log($"took focus from grant by {p.Src}; cursor landed at {landX},{landY}");
+            StatusChanged?.Invoke();
+        }
+    }
+
+    private void HandleFocusAck(Packet p)
+    {
+        lock (_stateLock)
+        {
+            if (p.Src != _pendingGrantTarget) return;
+            _pendingGrantTarget = 0;
+
+            if (p.PData == 0) // refused
+            {
+                Log($"grant to {p.Src} refused");
+                return;
+            }
+
+            if (_relayParking)
+            {
+                // Chaining case: my grant was accepted by the next machine;
+                // my own cursor is now stale — park it.
+                _relayParking = false;
+                ParkCursorLocked();
+            }
+            else
+            {
+                // Normal handoff: I become driven by the grant receiver.
+                _controlledBy = p.Src;
+                _lastForwardX = -1; // re-seed delta base
+                ParkCursorLocked();
+            }
+            Log(_controlledBy != 0 ? $"now driven by {_controlledBy}" : "relay parked");
+            StatusChanged?.Invoke();
+        }
+    }
+
+    private void HandleOwnerTook(Packet p)
+    {
+        lock (_stateLock)
+        {
+            if (p.OwnerId == _cfg.MachineId) return;
+            // Re-target only if I'm already in the driving chain. Free, idle
+            // machines keep their local input (they have their own user!).
+            if (_controlledBy != 0 && _controlledBy != p.OwnerId)
+            {
+                Log($"focus chain re-targeted: {_controlledBy} -> {p.OwnerId}");
+                _controlledBy = p.OwnerId;
+                _lastForwardX = -1;
+                StatusChanged?.Invoke();
+            }
+        }
+    }
+
+    private void HandleYield(Packet p)
+    {
+        // "You are no longer my input target; park your cursor."
+        lock (_stateLock)
+        {
+            ParkCursorLocked();
+            Injector.ReleaseAll();
+            Log($"yielded by {p.Src}; cursor parked");
+            StatusChanged?.Invoke();
+        }
+    }
+
+    private void HandleOwnerAll(Packet p)
+    {
+        lock (_stateLock)
+        {
+            bool on = p.PData != 0;
+            _allMode = on;
+            _allHost = on ? p.OwnerId : 0;
+            _controlledBy = 0;
+            _lastForwardX = -1;
+            if (!on) UnparkCursorLocked();
+            Log(on ? $"ALL mode ON (host {_allHost})" : "ALL mode OFF");
+            StatusChanged?.Invoke();
+        }
+    }
+
+    private void OnNeighborChanged(uint peerId, bool connected, string detail)
+    {
+        lock (_stateLock)
+        {
+            if (!connected)
+            {
+                if (_controlledBy == peerId)
+                {
+                    _controlledBy = 0;
+                    UnparkCursorLocked();
+                    Log($"driver {peerId} link lost; focus reclaimed locally ({detail})");
+                }
+                if (_pendingGrantTarget == peerId)
+                    _pendingGrantTarget = 0;
+                if (_allMode && _allHost == peerId)
+                {
+                    _allMode = false;
+                    _allHost = 0;
+                    UnparkCursorLocked();
+                }
+                StatusChanged?.Invoke();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Edge handoff (free machine -> neighbor)
+    // ------------------------------------------------------------------
+
+    private void TryEdgeHandoff(int x, int y, int lastX, int lastY)
+    {
+        long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+        if (now - _lastHandoffMs < 250) return; // debounce
+
+        Native.RECT d = Native.GetVirtualDesktopBounds();
+        NeighborSide? side = null;
+
+        // Prefer the direction of travel; fall back to any edge.
+        int dx = lastX >= 0 ? x - lastX : 0;
+        int dy = lastY >= 0 ? y - lastY : 0;
+        bool horizontal = Math.Abs(dx) >= Math.Abs(dy);
+
+        (NeighborSide s, bool hit)[] checks =
+        {
+            (NeighborSide.Right, x >= d.right - 1),
+            (NeighborSide.Left,  x <= d.left + 1),
+            (NeighborSide.Down,  y >= d.bottom - 1),
+            (NeighborSide.Up,    y <= d.top + 1),
+        };
+
+        if (horizontal)
+        {
+            if (dx >= 0 && checks[0].hit) side = NeighborSide.Right;
+            else if (dx < 0 && checks[1].hit) side = NeighborSide.Left;
+            else if (checks[0].hit) side = NeighborSide.Right;
+            else if (checks[1].hit) side = NeighborSide.Left;
+        }
+        else
+        {
+            if (dy >= 0 && checks[2].hit) side = NeighborSide.Down;
+            else if (dy < 0 && checks[3].hit) side = NeighborSide.Up;
+            else if (checks[2].hit) side = NeighborSide.Down;
+            else if (checks[3].hit) side = NeighborSide.Up;
+        }
+
+        if (side == null) return;
+        NeighborSide s = side.Value;
+        if (s == _suppressSide) return; // hysteresis
+
+        NeighborConfig? neighbor = _cfg.Neighbors.FirstOrDefault(n => n.IsConfigured && n.Side == s);
+        if (neighbor == null) return; // no machine on that side
+
+        if (_mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
+        {
+            Log($"edge handoff to {s} skipped: machine {neighbor.MachineId} not connected");
+            return;
+        }
+
+        // Landing ratios: preserve the across-axis position proportionally;
+        // the across-axis lands at the far edge of the target (small ratio for
+        // right/down targets, near-65535 for left/up targets).
+        int ratioX, ratioY;
+        int width = Math.Max(1, d.right - d.left);
+        int height = Math.Max(1, d.bottom - d.top);
+        switch (s)
+        {
+            case NeighborSide.Right:
+                ratioX = 512; ratioY = (int)((long)(y - d.top) * 65535 / height); break;
+            case NeighborSide.Left:
+                ratioX = 65000; ratioY = (int)((long)(y - d.top) * 65535 / height); break;
+            case NeighborSide.Down:
+                ratioY = 512; ratioX = (int)((long)(x - d.left) * 65535 / width); break;
+            default: // Up
+                ratioY = 65000; ratioX = (int)((long)(x - d.left) * 65535 / width); break;
+        }
+
+        _lastHandoffMs = now;
+        _pendingGrantTarget = neighbor.MachineId;
+        _suppressSide = s;
+        _suppressAnchorX = x;
+        _suppressAnchorY = y;
+
+        // If I'm currently driven by someone, they must stop (and park).
+        if (_controlledBy != 0)
+            TrySend(Packet.Create(PacketType.Yield, _cfg.MachineId, _controlledBy), _controlledBy);
+
+        _relayParking = false;
+        SendFocusGrant(neighbor.MachineId, ratioX, ratioY);
+        Log($"edge handoff: granting focus to machine {neighbor.MachineId} ({s})");
+    }
+
+    /// <summary>Chain handoff from the DRIVEN side: my injected cursor reached
+    /// my edge toward a neighbor. Pass focus along without dropping the chain.</summary>
+    private void CheckChainedEdge()
+    {
+        lock (_stateLock)
+        {
+            if (_allMode) return;
+            if (!Native.GetCursorPos(out Native.POINT pt)) return;
+            Native.RECT d = Native.GetVirtualDesktopBounds();
+
+            NeighborSide? side = null;
+            if (pt.x >= d.right - 1) side = NeighborSide.Right;
+            else if (pt.x <= d.left + 1) side = NeighborSide.Left;
+            else if (pt.y >= d.bottom - 1) side = NeighborSide.Down;
+            else if (pt.y <= d.top + 1) side = NeighborSide.Up;
+            if (side == null) return;
+            if (side == _suppressSide) return;
+
+            NeighborConfig? neighbor = _cfg.Neighbors.FirstOrDefault(n => n.IsConfigured && n.Side == side);
+            if (neighbor == null || neighbor.MachineId == _cfg.MachineId) return;
+            if (_mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
+                return;
+
+            int ratioX, ratioY;
+            int width = Math.Max(1, d.right - d.left);
+            int height = Math.Max(1, d.bottom - d.top);
+            switch (side.Value)
+            {
+                case NeighborSide.Right: ratioX = 512; ratioY = (int)((long)(pt.y - d.top) * 65535 / height); break;
+                case NeighborSide.Left: ratioX = 65000; ratioY = (int)((long)(pt.y - d.top) * 65535 / height); break;
+                case NeighborSide.Down: ratioY = 512; ratioX = (int)((long)(pt.x - d.left) * 65535 / width); break;
+                default: ratioY = 65000; ratioX = (int)((long)(pt.x - d.left) * 65535 / width); break;
+            }
+
+            _suppressSide = side.Value;
+            _suppressAnchorX = pt.x;
+            _suppressAnchorY = pt.y;
+            _pendingGrantTarget = neighbor.MachineId;
+            _relayParking = true; // on ack: park my (now stale) cursor
+            SendFocusGrant(neighbor.MachineId, ratioX, ratioY);
+            Log($"chained edge handoff: granting focus onward to machine {neighbor.MachineId}");
+        }
+    }
+
+    private void HandleSwitchToNeighborSlot(int slot)
+    {
+        // Ctrl+Alt+F1..F4 -> neighbor slots in Side order (Left,Right,Up,Down).
+        NeighborSide[] sides = { NeighborSide.Left, NeighborSide.Right, NeighborSide.Up, NeighborSide.Down };
+        if (slot < 0 || slot >= sides.Length) return;
+        NeighborConfig? neighbor = _cfg.Neighbors.FirstOrDefault(n => n.IsConfigured && n.Side == sides[slot]);
+        if (neighbor == null) { Log($"hotkey slot {slot + 1}: no neighbor configured"); return; }
+        RequestFocusTo(neighbor.MachineId);
+    }
+
+    /// <summary>Ask a neighbor to take input focus (hotkeys, tray menu, self-test).
+    /// This machine yields: it stops driving anyone, the neighbor lands its cursor
+    /// mid-screen, and this machine becomes driven by the neighbor.</summary>
+    public void RequestFocusTo(uint neighborId)
+    {
+        if (neighborId == _cfg.MachineId) return;
+        lock (_stateLock)
+        {
+            if (_allMode) return; // exit ALL mode first
+            if (_controlledBy != 0)
+                TrySend(Packet.Create(PacketType.Yield, _cfg.MachineId, _controlledBy), _controlledBy);
+            _controlledBy = 0;
+            _lastForwardX = -1;
+            _pendingGrantTarget = neighborId;
+            _relayParking = false;
+            SendFocusGrant(neighborId, 32768, 32768); // land mid-screen
+            Log($"requesting focus from machine {neighborId}");
+        }
+    }
+
+    /// <summary>Self-test: take focus back locally without the Win+L injection
+    /// (same state changes as HandleTakeBackAndLock minus the lock).</summary>
+    public bool SelfTestTakeBack()
+    {
+        lock (_stateLock)
+        {
+            if (_controlledBy == 0) return false;
+            uint oldDriver = _controlledBy;
+            TrySend(Packet.Create(PacketType.Yield, _cfg.MachineId, oldDriver), oldDriver);
+            _controlledBy = 0;
+            _lastForwardX = -1;
+            UnparkCursorLocked();
+            return true;
+        }
+    }
+
+    private void HandleToggleAllMode()
+    {
+        lock (_stateLock)
+        {
+            if (!_allMode)
+            {
+                _allMode = true;
+                _allHost = _cfg.MachineId;
+                _controlledBy = 0;
+                _lastForwardX = -1;
+                Packet p = Packet.Create(PacketType.OwnerAll, _cfg.MachineId, MachineIds.All);
+                p.OwnerId = _cfg.MachineId;
+                p.PData = 1;
+                _mesh?.SendToAll(p);
+                Log("ALL mode ON (I am the host)");
+            }
+            else
+            {
+                _allMode = false;
+                _allHost = 0;
+                UnparkCursorLocked();
+                Packet p = Packet.Create(PacketType.OwnerAll, _cfg.MachineId, MachineIds.All);
+                p.OwnerId = 0;
+                p.PData = 0;
+                _mesh?.SendToAll(p);
+                Log("ALL mode OFF");
+            }
+            StatusChanged?.Invoke();
+        }
+    }
+
+    private void HandleTakeBackAndLock()
+    {
+        lock (_stateLock)
+        {
+            if (_controlledBy == 0 && !_allMode) return; // free already: Win+L passes through natively
+
+            uint oldDriver = _controlledBy;
+            if (oldDriver != 0)
+                TrySend(Packet.Create(PacketType.Yield, _cfg.MachineId, oldDriver), oldDriver);
+
+            _controlledBy = 0;
+            _allMode = false;
+            _allHost = 0;
+            _lastForwardX = -1;
+            UnparkCursorLocked();
+            Log("focus taken back locally (Win+L)");
+            StatusChanged?.Invoke();
+
+            // Re-inject Win+L locally so the machine actually locks.
+            Injector.Key(0x5B, Native.MapVirtualKey(0x5B, Native.MAPVK_VK_TO_VSC), 0);
+            Injector.Key(0x5B, Native.MapVirtualKey(0x5B, Native.MAPVK_VK_TO_VSC), 1);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Cursor parking
+    // ------------------------------------------------------------------
+
+    private void ParkCursorLocked()
+    {
+        if (_cursorParked) return;
+        _cursorParked = true;
+        _lastForwardX = -1;
+        InputHooks.ParkCursor();
+    }
+
+    private void UnparkCursorLocked()
+    {
+        if (!_cursorParked) return;
+        _cursorParked = false;
+        InputHooks.UnparkCursor();
+        if (Native.GetCursorPos(out Native.POINT pt))
+        {
+            _lastLocalX = pt.x;
+            _lastLocalY = pt.y;
+        }
+    }
+
+    private void ArmHysteresisForLanding(int landX, int landY)
+    {
+        Native.RECT d = Native.GetVirtualDesktopBounds();
+        if (landX <= d.left + 2) { _suppressSide = NeighborSide.Left; }
+        else if (landX >= d.right - 2) { _suppressSide = NeighborSide.Right; }
+        else if (landY <= d.top + 2) { _suppressSide = NeighborSide.Up; }
+        else if (landY >= d.bottom - 2) { _suppressSide = NeighborSide.Down; }
+        else _suppressSide = (NeighborSide)(-1);
+        _suppressAnchorX = landX;
+        _suppressAnchorY = landY;
+    }
+
+    // ------------------------------------------------------------------
+    // Injected-position tracking + self-test helpers
+    // ------------------------------------------------------------------
+
+    private void TrackInjectedRelative(int dx, int dy)
+    {
+        if (!Native.GetCursorPos(out Native.POINT pt)) return;
+        _lastLocalX = pt.x;
+        _lastLocalY = pt.y;
+    }
+
+    private void TrackInjectedAbsolute(int normX, int normY)
+    {
+        Native.RECT d = Native.GetVirtualDesktopBounds();
+        _lastLocalX = d.left + (int)((long)normX * (d.right - d.left) / 65535);
+        _lastLocalY = d.top + (int)((long)normY * (d.bottom - d.top) / 65535);
+    }
+
+    /// <summary>Self-test: programmatically trigger an edge handoff (bypasses
+    /// the physical cursor). Same code path the hook uses.</summary>
+    public bool SelfTestTriggerHandoff(NeighborSide side)
+    {
+        Native.RECT d = Native.GetVirtualDesktopBounds();
+        (int x, int y) = side switch
+        {
+            NeighborSide.Right => (d.right - 1, (d.top + d.bottom) / 2),
+            NeighborSide.Left => (d.left + 1, (d.top + d.bottom) / 2),
+            NeighborSide.Down => ((d.left + d.right) / 2, d.bottom - 1),
+            _ => ((d.left + d.right) / 2, d.top + 1),
+        };
+        lock (_stateLock)
+        {
+            _lastHandoffMs = 0; // beat the debounce
+            _suppressSide = (NeighborSide)(-1);
+            TryEdgeHandoff(x, y, x, y);
+            return _pendingGrantTarget != 0;
+        }
+    }
+
+    /// <summary>Self-test: inject a synthetic relative mouse move as if the
+    /// local user moved the mouse (driven mode only).</summary>
+    public void SelfTestSyntheticMove(int dx, int dy)
+    {
+        lock (_stateLock)
+        {
+            if (_lastForwardX < 0) { _lastForwardX = 0; _lastForwardY = 0; }
+            OnMouseEventForward(MouseEvents.Move, 0, _lastForwardX + dx, _lastForwardY + dy);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    private void SendFocusGrant(uint targetId, int ratioX, int ratioY)
+    {
+        Packet p = Packet.Create(PacketType.FocusGrant, _cfg.MachineId, targetId);
+        p.PA = ratioX;
+        p.PB = ratioY;
+        TrySend(p, targetId);
+    }
+
+    private void SendFocusAck(uint toId, bool ok)
+    {
+        Packet p = Packet.Create(PacketType.FocusAck, _cfg.MachineId, toId);
+        p.OwnerId = _cfg.MachineId;
+        p.PData = ok ? 1 : 0;
+        TrySend(p, toId);
+    }
+
+    private void BroadcastOwnerTook()
+    {
+        Packet p = Packet.Create(PacketType.OwnerTook, _cfg.MachineId, MachineIds.All);
+        p.OwnerId = _cfg.MachineId;
+        _mesh?.SendToAll(p);
+    }
+
+    private void SendMouse(uint target, int eventFlags, int wheelData, int dx, int dy)
+    {
+        Packet p = Packet.Create(PacketType.InputMouse, _cfg.MachineId, target);
+        p.PEvent = (uint)eventFlags;
+        p.PA = dx;
+        p.PB = dy;
+        p.PData = wheelData;
+        TrySend(p, target);
+    }
+
+    private void TrySend(Packet p, uint target)
+    {
+        try
+        {
+            if (target == MachineIds.All)
+            {
+                _mesh?.SendToAll(p);
+                return;
+            }
+            if (_mesh == null || !_mesh.SendTo(target, p))
+                Log($"send {p.Type} to {target} failed (no link)");
+        }
+        catch (Exception ex)
+        {
+            Log($"send {p.Type} to {target} threw: {ex.Message}");
+        }
+    }
+
+    // ---- UI-facing helpers (TrayApp) ----
+
+    public void ToggleAllModeFromUi() => HandleToggleAllMode();
+
+    public IReadOnlyList<NeighborStatus> GetNeighborStatuses() =>
+        _mesh?.GetStatuses() ?? (IReadOnlyList<NeighborStatus>)Array.Empty<NeighborStatus>();
+
+    public bool IsNeighborConnected(uint id) =>
+        _mesh?.GetStatuses().Any(st => st.Config.MachineId == id && st.State == Net.LinkState.Connected) ?? false;
+
+    /// <summary>Clipboard transport helpers used by ClipboardSync.</summary>
+    public void BroadcastClipboard(Packet p) => _mesh?.SendToAll(p);
+
+    /// <summary>Hash of the last peer clipboard content applied here (self-test/debug).</summary>
+    public ulong ClipboardAppliedHash => _clipboard?.LastAppliedHash ?? 0;
+
+    /// <summary>Self-test: announce `text` as a fresh clipboard change.</summary>
+    public void SelfTestClipboardPush(string text) => _clipboard?.SelfTestPush(text);
+
+    public void SendClipboard(Packet p, uint to)
+    {
+        try { _mesh?.SendTo(to, p); }
+        catch (Exception ex) { Log($"clipboard send to {to} failed: {ex.Message}"); }
+    }
+
+    /// <summary>Human-readable status for the tray tooltip / self-test.</summary>
+    public string GetStatusString()
+    {
+        lock (_stateLock)
+        {
+            if (_allMode)
+                return _allHost == _cfg.MachineId ? "ALL mode (host)" : $"ALL mode (peer of {_allHost})";
+            if (_controlledBy != 0) return $"Controlled by machine {_controlledBy}";
+            int links = _mesh?.ReadyLinkCount ?? 0;
+            return $"Free — {links} link(s) up";
+        }
+    }
+
+    public bool IsCursorParked
+    {
+        get { lock (_stateLock) return _cursorParked; }
+    }
+
+    public uint ControlledBy
+    {
+        get { lock (_stateLock) return _controlledBy; }
+    }
+
+    internal static void Log(string msg)
+    {
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenBorders");
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "openborders.log"),
+                $"{DateTime.UtcNow:O} {msg}{Environment.NewLine}");
+        }
+        catch { }
+    }
+}

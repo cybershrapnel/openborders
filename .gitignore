@@ -1,0 +1,17 @@
+# Build artifacts
+bin/
+obj/
+
+# Standalone exe (build artifact — rebuild: dotnet publish, see README.md)
+/OpenBorders.exe
+
+# Decompiled Microsoft MWB reference code (proprietary; regenerate with
+# ilspycmd — exact commands in docs/RE-FINDINGS.md §1). Not source, not
+# ours to distribute.
+/re/decompiled/
+
+# IDE / OS junk
+.vs/
+*.user
+*.suo
+Thumbs.db
