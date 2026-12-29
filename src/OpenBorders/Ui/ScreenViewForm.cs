@@ -18,13 +18,22 @@ public sealed class ScreenViewForm : Form
 {
     readonly AppConfig _cfg;
 
-    readonly Panel _topBar = new() { Dock = DockStyle.Top, Height = 48, BackColor = Theme.Bar };
+    readonly FlowLayoutPanel _topBar = new()
+    {
+        Dock = DockStyle.Top,
+        Height = 48,
+        BackColor = Theme.Bar,
+        FlowDirection = FlowDirection.LeftToRight,
+        WrapContents = false,
+        Padding = new Padding(12, 10, 12, 0),
+    };
     readonly Panel _statusBar = new() { Dock = DockStyle.Bottom, Height = 28, BackColor = Theme.Bar };
     readonly CanvasPanel _canvas = new() { Dock = DockStyle.Fill, BackColor = Theme.Bg };
     readonly ComboBox _cmbMachine = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200 };
     readonly ComboBox _cmbMonitor = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230 };
     readonly Button _btnConnect;
     readonly Button _btnFit;
+    readonly Button _btnControl;
     readonly Label _status = new()
     {
         AutoSize = false,
@@ -43,6 +52,9 @@ public sealed class ScreenViewForm : Form
     readonly object _frameLock = new();
     bool _fit = true;
     bool _connected;
+    bool _controlOn;
+    Rectangle _lastDst;   // where the current frame was drawn (input mapping)
+    string _peerName = "";
     int _frameCount;
     int _lastFpsCount;
     int _fpsTick;
@@ -61,12 +73,10 @@ public sealed class ScreenViewForm : Form
         ShowInTaskbar = true;
 
         _btnConnect = Theme.FlatButton("Connect");
-        _btnConnect.Location = new Point(284, 10);
         _btnConnect.Size = new Size(96, 28);
         _btnConnect.Click += (_, _) => DoConnect();
 
         _btnFit = Theme.FlatButton("Fit");
-        _btnFit.Location = new Point(730, 10);
         _btnFit.Size = new Size(84, 28);
         _btnFit.Click += (_, _) =>
         {
@@ -75,22 +85,34 @@ public sealed class ScreenViewForm : Form
             _canvas.Invalidate();
         };
 
+        _btnControl = Theme.FlatButton("Control");
+        _btnControl.Size = new Size(104, 28);
+        _btnControl.Click += (_, _) => ToggleControl();
+
         _cmbMachine.BackColor = Theme.Input;
         _cmbMachine.ForeColor = Theme.Fg;
-        _cmbMachine.Location = new Point(70, 12);
         _cmbMonitor.BackColor = Theme.Input;
         _cmbMonitor.ForeColor = Theme.Fg;
-        _cmbMonitor.Location = new Point(470, 12);
         _cmbMonitor.SelectedIndexChanged += (_, _) => SwitchMonitor();
 
+        // Flow layout (Machine / Connect / Monitor / Fit / Control) survives resizes.
         _topBar.Controls.Add(MakeBarLabel("Machine"));
-        _topBar.Controls[0].Location = new Point(12, 17);
         _topBar.Controls.Add(_cmbMachine);
         _topBar.Controls.Add(_btnConnect);
         _topBar.Controls.Add(MakeBarLabel("Monitor"));
-        _topBar.Controls[3].Location = new Point(404, 17);
         _topBar.Controls.Add(_cmbMonitor);
         _topBar.Controls.Add(_btnFit);
+        _topBar.Controls.Add(_btnControl);
+
+        // Control (phase 2): while enabled, mouse/keyboard on the picture are
+        // forwarded to the peer and injected there.
+        _canvas.MouseMove += OnCanvasMouseMove;
+        _canvas.MouseDown += OnCanvasMouseDown;
+        _canvas.MouseUp += OnCanvasMouseUp;
+        _canvas.MouseWheel += OnCanvasWheel;
+        _canvas.KeyDown += OnCanvasKeyDown;
+        _canvas.KeyUp += OnCanvasKeyUp;
+        Deactivate += (_, _) => ReleaseControlIfOn();
 
         _canvas.Paint += PaintCanvas;
 
@@ -124,6 +146,7 @@ public sealed class ScreenViewForm : Form
         Font = new Font("Segoe UI", 9f),
         AutoSize = true,
         UseMnemonic = false,
+        Margin = new Padding(3, 8, 3, 3),
     };
 
     // ---- connect / view ----
@@ -173,6 +196,8 @@ public sealed class ScreenViewForm : Form
         {
             _status.Text = "stream ended: " + reason;
             _connected = false;
+            _controlOn = false;
+            _btnControl.Text = "Control";
             _btnConnect.Enabled = true;
         });
 
@@ -202,10 +227,16 @@ public sealed class ScreenViewForm : Form
             }
         }
         _connected = true;
+        _peerName = peer.Name;
+        _controlOn = false;
+        _btnControl.Text = "Control";
+        _btnControl.BackColor = Theme.CardHi;
+        _btnControl.ForeColor = Theme.Fg;
 
         Text = $"{peer.Name} — virtual screen";
         _btnConnect.Enabled = true;
         if (mons.Length == 0) _status.Text = "peer published no monitors";
+        else _canvas.Focus();
     }
 
     sealed record MonitorItem(int Index, string Text);
@@ -223,6 +254,97 @@ public sealed class ScreenViewForm : Form
         {
             _status.Text = "switch failed: " + ex.Message;
         }
+    }
+
+    // ---- control (phase 2: input passthrough) ----
+
+    void ToggleControl()
+    {
+        if (!_connected)
+        {
+            _status.Text = "connect first, then enable control";
+            return;
+        }
+        _controlOn = !_controlOn;
+        _btnControl.Text = _controlOn ? "Control: ON" : "Control";
+        _btnControl.BackColor = _controlOn ? Theme.Green : Theme.CardHi;
+        _btnControl.ForeColor = _controlOn ? Theme.Input : Theme.Fg;
+        _status.Text = _controlOn
+            ? $"control ON — mouse/keyboard go to {_peerName}; click the picture to give it focus"
+            : "control off";
+        if (_controlOn) _canvas.Focus();
+        else ReleaseControlIfOn();
+    }
+
+    /// <summary>Don't let the peer keep holding buttons/keys we stopped using.</summary>
+    void ReleaseControlIfOn()
+    {
+        if (!_controlOn) return;
+        try { _client?.SendReleaseAll(); } catch { /* best effort */ }
+    }
+
+    (ushort x, ushort y) ToNormalized(Point p)
+    {
+        float fx = Math.Clamp((p.X - _lastDst.X) / (float)Math.Max(1, _lastDst.Width), 0f, 1f);
+        float fy = Math.Clamp((p.Y - _lastDst.Y) / (float)Math.Max(1, _lastDst.Height), 0f, 1f);
+        return ((ushort)(fx * 65535), (ushort)(fy * 65535));
+    }
+
+    static byte? ButtonCode(MouseButtons b) => b switch
+    {
+        MouseButtons.Left => (byte)0,
+        MouseButtons.Right => (byte)1,
+        MouseButtons.Middle => (byte)2,
+        _ => null,
+    };
+
+    void OnCanvasMouseMove(object? s, MouseEventArgs e)
+    {
+        if (!_controlOn || _client == null || _lastDst.IsEmpty) return;
+        (ushort xn, ushort yn) = ToNormalized(e.Location);
+        try { _client.SendMouseMove(xn, yn); } catch { }
+    }
+
+    void OnCanvasMouseDown(object? s, MouseEventArgs e)
+    {
+        _canvas.Focus();
+        if (!_controlOn || _client == null) return;
+        byte? btn = ButtonCode(e.Button);
+        if (btn != null) try { _client.SendButton(btn.Value, true); } catch { }
+    }
+
+    void OnCanvasMouseUp(object? s, MouseEventArgs e)
+    {
+        if (!_controlOn || _client == null) return;
+        byte? btn = ButtonCode(e.Button);
+        if (btn != null) try { _client.SendButton(btn.Value, false); } catch { }
+    }
+
+    void OnCanvasWheel(object? s, MouseEventArgs e)
+    {
+        if (!_controlOn || _client == null) return;
+        try { _client.SendWheel((short)Math.Clamp(e.Delta, short.MinValue, short.MaxValue)); } catch { }
+    }
+
+    /// <summary>Navigation cluster / numpad keys need KEYEVENTF_EXTENDEDKEY
+    /// (left Ctrl/Alt don't — WinForms Keys has no right-modifier split).</summary>
+    static bool IsExtendedKey(Keys k) => k is Keys.Up or Keys.Down or Keys.Left or Keys.Right
+        or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown or Keys.Insert or Keys.Delete
+        or Keys.NumLock or Keys.Divide or Keys.Multiply or Keys.Separator or Keys.PrintScreen
+        or Keys.Apps or Keys.Sleep;
+
+    void OnCanvasKeyDown(object? s, KeyEventArgs e)
+    {
+        if (!_controlOn || _client == null) return;
+        e.Handled = true; // the picture gets the keystroke, not the form
+        try { _client.SendKey((int)e.KeyCode, (ushort)(e.KeyValue >> 16), false, IsExtendedKey(e.KeyCode)); } catch { }
+    }
+
+    void OnCanvasKeyUp(object? s, KeyEventArgs e)
+    {
+        if (!_controlOn || _client == null) return;
+        e.Handled = true;
+        try { _client.SendKey((int)e.KeyCode, (ushort)(e.KeyValue >> 16), true, IsExtendedKey(e.KeyCode)); } catch { }
     }
 
     // ---- frames ----
@@ -293,6 +415,7 @@ public sealed class ScreenViewForm : Form
                                 bmp.Width, bmp.Height);
             e.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
         }
+        _lastDst = dst;
         e.Graphics.DrawImage(bmp, dst);
     }
 

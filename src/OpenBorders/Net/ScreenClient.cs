@@ -113,6 +113,68 @@ public sealed class ScreenClient : IDisposable
         catch { /* best effort */ }
     }
 
+    // ---- input passthrough (phase 2: click-to-control) ----
+    // Command kinds on the same encrypted cmd channel:
+    //   3 = move (u16 xNorm, u16 yNorm — 0..65535 within the viewed monitor)
+    //   4 = button (u8 button 0=left/1=right/2=middle, u8 down)
+    //   5 = wheel (i16 delta, ±120 per notch)
+    //   6 = key (i32 vk, u16 scan, u8 flags: bit0 up, bit1 extended)
+    //   7 = release all buttons/modifiers (stuck-key safety)
+
+    /// <summary>Cursor move, normalized 0..65535 within the viewed monitor.</summary>
+    public void SendMouseMove(ushort xNorm, ushort yNorm)
+    {
+        byte[] c = new byte[5];
+        c[0] = 3;
+        BitConverter.TryWriteBytes(c.AsSpan(1), xNorm);
+        BitConverter.TryWriteBytes(c.AsSpan(3), yNorm);
+        SendCmd(c);
+    }
+
+    /// <summary>Button event: 0=left, 1=right, 2=middle.</summary>
+    public void SendButton(byte button, bool down)
+    {
+        byte[] c = new byte[3];
+        c[0] = 4;
+        c[1] = button;
+        c[2] = (byte)(down ? 1 : 0);
+        SendCmd(c);
+    }
+
+    /// <summary>Wheel notch delta (±120 per notch).</summary>
+    public void SendWheel(short delta)
+    {
+        byte[] c = new byte[3];
+        c[0] = 5;
+        BitConverter.TryWriteBytes(c.AsSpan(1), delta);
+        SendCmd(c);
+    }
+
+    /// <summary>Key event. up = key-up; extended = KEYEVENTF_EXTENDEDKEY set.</summary>
+    public void SendKey(int vk, ushort scan, bool up, bool extended)
+    {
+        byte[] c = new byte[8];
+        c[0] = 6;
+        BitConverter.TryWriteBytes(c.AsSpan(1), vk);
+        BitConverter.TryWriteBytes(c.AsSpan(5), scan);
+        c[7] = (byte)((up ? 1 : 0) | (extended ? 2 : 0));
+        SendCmd(c);
+    }
+
+    /// <summary>Release all buttons/modifiers on the host. Sent when control
+    /// is lost (alt-tab away, disconnect, monitor switch) so a vanished
+    /// viewer can't leave the target machine holding a click or Ctrl.</summary>
+    public void SendReleaseAll()
+    {
+        try { SendCmd(new byte[] { 7 }); } catch { /* best effort */ }
+    }
+
+    void SendCmd(byte[] cmd)
+    {
+        NetworkStream ns = _ns ?? throw new InvalidOperationException("not connected");
+        SendEncrypted(ns, cmd, AadCmd);
+    }
+
     void RecvLoop()
     {
         NetworkStream? ns = _ns;

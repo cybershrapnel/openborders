@@ -78,10 +78,15 @@ handoff. Every frame is AES-256-GCM encrypted with the grid key (same trust
 root as the mesh), and the connection opens with an *encrypted hello*: a
 machine without the key is refused before it even learns your monitor layout.
 
-v1 scope: view-only (no input passthrough into the remote screen yet), one
-capture task per viewer connection. True OS-level "extended display" (the
-peer showing up as a real monitor) needs an IddCx virtual-display driver —
-a separate project.
+**Control:** the viewer has a **Control** toggle — switch it on, click the
+picture, and your mouse/keyboard drive that machine (moves, clicks, wheel
+and keys are forwarded and injected there, stamped so they never trigger
+handoffs or get re-broadcast). Lose focus (alt-tab) or toggle off and the
+target releases any held buttons/keys automatically. One capture task per
+viewer connection.
+
+True OS-level "extended display" (the peer showing up as a real monitor)
+needs an IddCx virtual-display driver — a separate project.
 
 Port **15200** was chosen deliberately: the real MWB uses 15100/15101, so both
 apps can run side by side during the transition.
@@ -178,7 +183,7 @@ openborders/
 | Key rotation | re-type everywhere | ✓ **one click**; online peers sync over the wire, offline re-join |
 | Edge handoff + screen matrix | ✓ 4 sides | ✓ **free 5×3 grid** (lines, L-shapes, corners, diagonals) |
 | Multi-monitor handoff | treats desktop as one canvas | ✓ **monitor-aware landing** (per-machine topology exchange; lands on the right monitor) |
-| Live screen view of a paired PC | ✗ | ✓ **virtual screens v1** (encrypted sideband, ~20 fps, view-only) |
+| Live screen view of a paired PC | ✗ | ✓ **virtual screens** (encrypted sideband, ~20 fps, view + click-to-control) |
 | All-PC mode (Ctrl×4) | ✓ | ✓ |
 | Hotkeys Ctrl+Alt+F1..F4 / S / Q, Win+L take-back | partial | ✓ |
 | Clipboard sync (text + image) | ✓ + drag-drop relay | ✓ (text + image; **no drag-drop relay yet**) |

@@ -57,6 +57,9 @@ public sealed class ScreenServer : IDisposable
     /// <summary>Optional log sink (Session wires this into the app log).</summary>
     public event Action<string>? StatusMessage;
 
+    /// <summary>Fires for every injected input event (diagnostics + self-test).</summary>
+    public event Action<string>? InputInjected;
+
     public ScreenServer(AppConfig cfg)
     {
         _cfg = cfg;
@@ -89,6 +92,8 @@ public sealed class ScreenServer : IDisposable
     {
         object sendLock = new();
         CancellationTokenSource? capCts = null;
+        int viewMonitor = -1;  // monitor this peer is viewing (input target); -1 = none
+        bool gotInput = false; // peer sent input? (governs release-on-disconnect)
         try
         {
             tcp.NoDelay = true;
@@ -136,10 +141,78 @@ public sealed class ScreenServer : IDisposable
                 if (kind == 1 && cmd.Length >= 5)
                 {
                     int mi = BitConverter.ToInt32(cmd, 1);
+                    viewMonitor = mi;
                     capCts?.Cancel();
                     capCts = new CancellationTokenSource();
                     CancellationToken inner = capCts.Token;
                     _ = Task.Run(() => CaptureLoop(tcp, ns, mi, inner, sendLock));
+                }
+
+                // ---- input passthrough (phase 2: click-to-control).
+                // Injected with the OBMK echo marker, so this machine's own
+                // hooks let these through WITHOUT edge handoff or re-forwarding
+                // — controlling a remote screen never yanks focus around.
+                if (kind == 7) // release all buttons/modifiers (stuck-key safety)
+                {
+                    Injector.ReleaseAll();
+                    gotInput = true;
+                    InputInjected?.Invoke("release");
+                    continue;
+                }
+                if (kind >= 3 && kind <= 6)
+                {
+                    if (viewMonitor < 0 || viewMonitor >= mons.Count) continue; // no active view: ignore
+                    gotInput = true;
+                    MonitorRect target = mons[viewMonitor];
+                    switch (kind)
+                    {
+                        case 3 when cmd.Length >= 5: // move: normalized 0..65535 within the viewed monitor
+                            {
+                                ushort xn = BitConverter.ToUInt16(cmd, 1);
+                                ushort yn = BitConverter.ToUInt16(cmd, 3);
+                                (int px, int py) = MonitorTopology.DenormalizeWithin(target, xn, yn);
+                                Native.RECT v = Native.GetVirtualDesktopBounds();
+                                int nvx = (int)((long)(px - v.left) * 65535 / Math.Max(1, v.right - v.left));
+                                int nvy = (int)((long)(py - v.top) * 65535 / Math.Max(1, v.bottom - v.top));
+                                Injector.MoveAbsolute(nvx, nvy);
+                                InputInjected?.Invoke("move");
+                                break;
+                            }
+                        case 4 when cmd.Length >= 3: // button: 0=left 1=right 2=middle
+                            {
+                                byte btn = cmd[1];
+                                bool down = cmd[2] != 0;
+                                bool ok = btn switch
+                                {
+                                    0 => down ? Injector.LeftDown() : Injector.LeftUp(),
+                                    1 => down ? Injector.RightDown() : Injector.RightUp(),
+                                    2 => down ? Injector.MiddleDown() : Injector.MiddleUp(),
+                                    _ => false,
+                                };
+                                string btxt = down ? "down" : "up";
+                                if (ok) InputInjected?.Invoke($"button {btn} {btxt}");
+                                break;
+                            }
+                        case 5 when cmd.Length >= 3: // wheel (±120 per notch)
+                            {
+                                short delta = BitConverter.ToInt16(cmd, 1);
+                                Injector.Wheel(delta);
+                                InputInjected?.Invoke($"wheel {delta}");
+                                break;
+                            }
+                        case 6 when cmd.Length >= 8: // key: vk, scan, flags (bit0 up, bit1 extended)
+                            {
+                                int vk = BitConverter.ToInt32(cmd, 1);
+                                ushort scan = BitConverter.ToUInt16(cmd, 5);
+                                byte kf = cmd[7];
+                                int flags = (kf & 1) != 0 ? (int)Native.KEYEVENTF_KEYUP : 0;
+                                if ((kf & 2) != 0) flags |= (int)Native.KEYEVENTF_EXTENDEDKEY;
+                                Injector.Key(vk, scan, flags);
+                                string ktxt = (kf & 1) != 0 ? "up" : "down";
+                                InputInjected?.Invoke($"key {vk} {ktxt}");
+                                break;
+                            }
+                    }
                 }
             }
         }
@@ -147,6 +220,10 @@ public sealed class ScreenServer : IDisposable
         finally
         {
             capCts?.Cancel();
+            // Stuck-key safety (same rule as mesh handoff): if this peer sent
+            // input, release buttons/modifiers so a vanished viewer can't
+            // leave the host holding a click or Ctrl.
+            if (gotInput) { try { Injector.ReleaseAll(); } catch { } }
             try { tcp.Close(); } catch { }
             lock (_clientsLock) _clients.Remove(tcp);
         }

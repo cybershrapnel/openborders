@@ -278,6 +278,8 @@ viewer (ScreenClient)                        host (ScreenServer)
   │ ◀──────── len | Enc(monitor list JSON, "ob-screen-ack") │  nothing leaks
   │ ── len | Enc([1=view][u32 monitorIdx], "ob-screen-cmd") ▶ │
   │ ◀──────── len | Enc(jpeg, "ob-screen-frame") ─────────── │  ~20 fps, q65
+  │ ── len | Enc([3=move][u16 xN][u16 yN], "ob-screen-cmd") ▶ │  click-to-control:
+  │ ── len | Enc([4=button]/[5=wheel]/[6=key]/[7=release]) ▶ │  injected on host
   │ ── len | Enc([0=quit]|[2=stop], "ob-screen-cmd") ──────▶ │
 ```
 
@@ -292,6 +294,18 @@ viewer (ScreenClient)                        host (ScreenServer)
   `1`=view (+ `u32 LE` monitor index; replaces any current capture),
   `2`=stop. Frames are JPEG q65 from GDI `CopyFromScreen` at ~20 fps, one
   capture task per viewer connection (dedupe is a later optimization).
+- **Input passthrough (phase 2, click-to-control):** cmd kinds extend with
+  `3`=move (`u16` x/y normalized 0..65535 *within the viewed monitor*; host
+  maps `DenormalizeWithin` → virtual desktop → `MoveAbsolute`),
+  `4`=button (`u8` 0=left/1=right/2=middle + down), `5`=wheel (`i16`
+  ±120/notch), `6`=key (`i32` vk, `u16` scan, flags: bit0 up, bit1
+  extended), `7`=release-all. Injection is stamped with the OBMK echo
+  marker, so the host's own hooks let these through **without edge handoff
+  or re-forwarding** — controlling a remote screen never yanks focus around
+  and never leaks input to other peers. Input is accepted only while a view
+  is active on that connection; on disconnect or control loss (alt-tab,
+  toggle off) the host runs `ReleaseAll` — stuck-key safety, same rule as
+  mesh handoff.
 - **Firewall:** `Program.cs` adds a best-effort rule for the sideband port
   alongside the grid/pairing rules.
 - Not part of the mesh protocol: no new `PacketType`s, no topology exchange —

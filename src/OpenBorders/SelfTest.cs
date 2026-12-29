@@ -417,6 +417,50 @@ public static class SelfTest
                     }
                     cli.Dispose();
 
+                    // 11b: click-to-control — viewer input commands must be
+                    // injected on the host, and ignored while no monitor is
+                    // being viewed (the auth gate is proven above/below).
+                    List<string> injected = new();
+                    object injLock = new();
+                    srv.InputInjected += msg => { lock (injLock) injected.Add(msg); };
+                    ScreenClient ctl = new("127.0.0.1", ScreenServer.PortFor(15400), scrCfg.Key);
+                    ctl.Handshake(14);
+                    ctl.SendMouseMove(32768, 32768);
+                    ctl.SendKey(0x41, 0x1E, false, false);
+                    Thread.Sleep(300);
+                    lock (injLock)
+                        if (injected.Count != 0) step11.Add("input accepted with no active view");
+                    ctl.StartView(pick);
+                    Thread.Sleep(200); // let the view command land before input
+                    ctl.SendMouseMove(10000, 20000);
+                    ctl.SendKey(0x41, 0x1E, false, false);
+                    ctl.SendKey(0x41, 0x1E, true, false);
+                    ctl.SendButton(0, true);
+                    ctl.SendButton(0, false);
+                    ctl.SendWheel(120);
+                    ctl.SendReleaseAll();
+                    for (int i = 0; i < 30; i++)
+                    {
+                        lock (injLock) { if (injected.Count >= 6) break; }
+                        Thread.Sleep(100);
+                    }
+                    lock (injLock)
+                    {
+                        if (injected.Count < 6)
+                            step11.Add($"expected >=6 injections, got {injected.Count}: [{string.Join(", ", injected)}]");
+                        else
+                        {
+                            string all = string.Join("|", injected);
+                            if (!all.Contains("move")) step11.Add("move injection missing");
+                            if (!all.Contains("key 65 down") || !all.Contains("key 65 up")) step11.Add("key down/up pair missing");
+                            if (!all.Contains("button 0 down") || !all.Contains("button 0 up")) step11.Add("button pair missing");
+                            if (!all.Contains("wheel")) step11.Add("wheel missing");
+                            if (!all.Contains("release")) step11.Add("release-all missing");
+                        }
+                    }
+                    ctl.Dispose(); // disconnect => host must release any held input
+                    Thread.Sleep(200);
+
                     // Wrong key: the encrypted-hello gate must refuse the peer.
                     ScreenClient bad = new("127.0.0.1", ScreenServer.PortFor(15400), "wrong-key-wrong-key-wrong-ke…");
                     try
