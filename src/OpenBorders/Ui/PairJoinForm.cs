@@ -28,6 +28,7 @@ public sealed class PairJoinForm : Form
         _cfg = cfg;
 
         Text = "Join a PC on this network";
+        Icon = AppIcon.Get();
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; MinimizeBox = false;
         ShowInTaskbar = false;

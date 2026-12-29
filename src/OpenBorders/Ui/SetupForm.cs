@@ -24,6 +24,7 @@ public sealed class SetupForm : Form
     public SetupForm(AppConfig cfg)
     {
         Text = "OpenBorders — Setup";
+        Icon = AppIcon.Get();
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -51,7 +52,7 @@ public sealed class SetupForm : Form
 
         FlowLayoutPanel buttons = new() { FlowDirection = FlowDirection.LeftToRight, AutoSize = true, Padding = new Padding(0, 8, 0, 0) };
         Button btnSave = new() { Text = "Save && connect", Width = 140, Height = 32 };
-        Button btnCancel = new() { Text = "Cancel", Width = 90, Height = 32 };
+        Button btnCancel = new() { Text = "Run in tray", Width = 140, Height = 32 };
         btnSave.Click += (_, _) => TrySave();
         btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         buttons.Controls.Add(btnSave);

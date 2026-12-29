@@ -35,9 +35,12 @@ internal static class Program
         if (cfg.FirstRun)
         {
             using SetupForm first = new(cfg);
-            if (first.ShowDialog() != DialogResult.OK)
-                return 0; // user cancelled first-run setup
-            cfg = AppConfig.Load();
+            // Cancel/close no longer kills the app: we drop to the tray with
+            // the (fresh, valid) config and the user can reopen Setup from the
+            // tray menu any time. "No tray icon after cancelling" was a real
+            // complaint — the app used to exit here.
+            if (first.ShowDialog() == DialogResult.OK)
+                cfg = AppConfig.Load();
         }
         else
         {

@@ -23,10 +23,9 @@ public sealed class TrayApp : ApplicationContext
 
         _tray = new NotifyIcon
         {
-            // V1 icon: the generic application icon. Swap in a real .ico via
-            // _tray.Icon = new Icon("openborders.ico") when branding matters
-            // (see MODDING.md).
-            Icon = SystemIcons.Application,
+            // The product icon (two monitors + crossing cursor), embedded as
+            // ob.ico — see Ui/AppIcon.cs.
+            Icon = AppIcon.Get(),
             Text = "OpenBorders",
             Visible = true,
         };

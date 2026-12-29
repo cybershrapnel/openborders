@@ -45,6 +45,7 @@ public sealed class PairHostForm : Form
         _session = session;
 
         Text = "Pair new PC";
+        Icon = AppIcon.Get();
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; MinimizeBox = false;
         ShowInTaskbar = false;
