@@ -69,7 +69,7 @@ public sealed class MainForm : Form
         _matrix.SetConfig(cfg);
         _matrix.NeighborsChanged += () => _tray.NotifyConfigChanged();
         _matrix.PairOnSide += _ => _tray.ShowPairHost();
-        _matrix.EditDetails += _ => _tray.ShowSetup();
+        _matrix.FocusRequested += id => _tray.FocusMachine(id);
 
         // Bottom bar: action buttons left, live status right.
         TableLayoutPanel bar = new()

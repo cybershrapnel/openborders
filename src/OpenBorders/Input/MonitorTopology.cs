@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using OpenBorders.Core;
 
 namespace OpenBorders.Input;
 
@@ -208,5 +209,34 @@ public static class MonitorTopology
         int px = m.Left + (int)((long)Math.Clamp(normX, 0, 65535) * m.Width / 65535);
         int py = m.Top + (int)((long)Math.Clamp(normY, 0, 65535) * m.Height / 65535);
         return (Math.Clamp(px, m.Left, m.Right), Math.Clamp(py, m.Top, m.Bottom));
+    }
+
+    /// <summary>Which neighbor should receive focus when the cursor exits
+    /// through this edge? An ALIGNED neighbor (same row/column, in the correct
+    /// direction) wins; otherwise the nearest diagonal neighbor in that
+    /// half-plane is the fallback, so line-, L-, and staggered grids all hand
+    /// off sensibly. Null when no configured neighbor lies in that direction.</summary>
+    public static NeighborConfig? PickNeighborForExit(IReadOnlyList<NeighborConfig> neighbors, NeighborSide exit)
+    {
+        NeighborConfig? best = null;
+        int bestScore = int.MaxValue;
+        foreach (NeighborConfig n in neighbors)
+        {
+            if (!n.IsConfigured) continue;
+            int fwd, lat;
+            bool aligned;
+            switch (exit)
+            {
+                case NeighborSide.Right: fwd = n.GridX; lat = n.GridY; aligned = lat == 0; break;
+                case NeighborSide.Left: fwd = -n.GridX; lat = n.GridY; aligned = lat == 0; break;
+                case NeighborSide.Down: fwd = n.GridY; lat = n.GridX; aligned = lat == 0; break;
+                default: fwd = -n.GridY; lat = n.GridX; aligned = lat == 0; break; // Up
+            }
+            if (fwd <= 0) continue; // not in this half-plane at all
+            // Aligned neighbors always beat diagonals; among those, nearest wins.
+            int score = (aligned ? 0 : 10_000) + Math.Abs(lat) * 16 + fwd;
+            if (score < bestScore) { bestScore = score; best = n; }
+        }
+        return best;
     }
 }

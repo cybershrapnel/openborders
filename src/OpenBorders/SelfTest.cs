@@ -86,6 +86,49 @@ public static class SelfTest
                 if (MonitorTopology.PickLandingIndex(peer, NeighborSide.Up, new MonitorRect(2000, 100, 1000, 500, false)) != 1)
                     step8.Add("Up handoff from band 1 did not pick monitor 1");
 
+                // Grid placement: exit-edge -> neighbor resolution for lines,
+                // L-shapes and diagonals (aligned beats diagonal; the wrong
+                // half-plane never fires).
+                // Legacy v2.0.0 config migration: "side" -> grid cell.
+                AppConfig mig = new();
+                mig.Neighbors.Add(new NeighborConfig { LegacySide = NeighborSide.Up, MachineId = 7, Host = "h" });
+                AppConfig.MigrateGrid(mig);
+                if (mig.Neighbors[0].GridX != 0 || mig.Neighbors[0].GridY != -1 || mig.Neighbors[0].LegacySide != null)
+                    step8.Add("legacy side migration wrong (expected Up -> (0,-1), legacy field dropped)");
+                NeighborConfig derived = new() { GridX = 1, GridY = -1 };
+                if (derived.Side != NeighborSide.Right)
+                    step8.Add($"derived Side wrong for (1,-1): got {derived.Side}, expected Right");
+                List<NeighborConfig> grid = new()
+                {
+                    new NeighborConfig { GridX = 1, GridY = 0, MachineId = 2, Host = "b" },  // right
+                    new NeighborConfig { GridX = 1, GridY = -1, MachineId = 3, Host = "c" }, // up-right (diagonal)
+                    new NeighborConfig { GridX = 0, GridY = 1, MachineId = 4, Host = "d" },  // below
+                    new NeighborConfig { GridX = -1, GridY = 0, MachineId = 5, Host = "e" }, // left
+                };
+                if (MonitorTopology.PickNeighborForExit(grid, NeighborSide.Right)?.MachineId != 2)
+                    step8.Add("exit Right must prefer the aligned (1,0) over the diagonal (1,-1)");
+                if (MonitorTopology.PickNeighborForExit(grid, NeighborSide.Down)?.MachineId != 4)
+                    step8.Add("exit Down must pick (0,1)");
+                if (MonitorTopology.PickNeighborForExit(grid, NeighborSide.Left)?.MachineId != 5)
+                    step8.Add("exit Left must pick (-1,0)");
+                if (MonitorTopology.PickNeighborForExit(grid, NeighborSide.Up)?.MachineId != 3)
+                    step8.Add("exit Up must fall back to the diagonal (1,-1) when nothing is aligned");
+                List<NeighborConfig> lshape = new()
+                {
+                    new NeighborConfig { GridX = 1, GridY = 0, MachineId = 2, Host = "b" },
+                    new NeighborConfig { GridX = 1, GridY = 1, MachineId = 3, Host = "c" },
+                };
+                if (MonitorTopology.PickNeighborForExit(lshape, NeighborSide.Right)?.MachineId != 2)
+                    step8.Add("L-shape: exit Right must still prefer the aligned (1,0)");
+                List<NeighborConfig> diagOnly = new()
+                {
+                    new NeighborConfig { GridX = 2, GridY = -1, MachineId = 6, Host = "f" },
+                };
+                if (MonitorTopology.PickNeighborForExit(diagOnly, NeighborSide.Up)?.MachineId != 6)
+                    step8.Add("diagonal-only grid: exit Up must reach (2,-1)");
+                if (MonitorTopology.PickNeighborForExit(diagOnly, NeighborSide.Down) != null)
+                    step8.Add("diagonal fallback must not fire for the wrong half-plane");
+
                 if (MonitorTopology.At(peer, 2000, 100) is not MonitorRect hit || hit.Left != 1920)
                     step8.Add("At() found the wrong monitor");
                 if (MonitorTopology.At(peer, 5000, 5000) != null)
@@ -210,7 +253,7 @@ public static class SelfTest
                         Endpoint = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, PairingManager.UdpPort),
                     };
 
-                    // 10a: fresh joiner — key installed, first free id + side.
+                    // 10a: fresh joiner — key installed, first free id + cell.
                     AppConfig joinCfg = new() { MachineId = 99, MachineName = "SELFTEST-JOINER", Port = 15300, Key = "", FirstRun = true, SavePathOverride = TestConfigPath("joiner") };
                     (bool ok, string message, JoinGrant? grant) res =
                         PairingManager.JoinAt(direct.Endpoint, direct, joinCfg, "SELFTEST-JOINER", 15300);
@@ -223,8 +266,13 @@ public static class SelfTest
                         else
                         {
                             NeighborConfig n = joinCfg.Neighbors[0];
-                            if (n.MachineId != 1 || n.Host != "127.0.0.1" || n.Port != 15200 || n.Side != NeighborSide.Left)
-                                step10.Add($"neighbor entry wrong: id={n.MachineId} host={n.Host}:{n.Port} side={n.Side}");
+                            // The host placed the joiner at its first-free cell
+                            // (-1,0) = Left; from the joiner the host sits at
+                            // the negated cell (1,0) = Right. (v2.0.0 had both
+                            // machines claim "Left" — geometrically
+                            // inconsistent; the grid model mirrors the views.)
+                            if (n.MachineId != 1 || n.Host != "127.0.0.1" || n.Port != 15200 || n.GridX != 1 || n.GridY != 0)
+                                step10.Add($"neighbor entry wrong: id={n.MachineId} host={n.Host}:{n.Port} cell=({n.GridX},{n.GridY})");
                         }
                         if (res.grant == null || !res.grant.Rotated || res.grant.HostName != "SELFTEST-PAIRHOST")
                             step10.Add("grant payload incomplete/wrong");
@@ -232,7 +280,7 @@ public static class SelfTest
 
                     // 10b: re-pair from the SAME endpoint (the key-rotation
                     // scenario): the host must update that machine in place —
-                    // same id, same side, name refreshed — not mint a new slot.
+                    // same id, same cell, name refreshed — not mint a new slot.
                     // (On loopback both joiners share 127.0.0.1, so a genuinely
                     // new second machine can't be distinguished from a re-pair;
                     // 10e covers fresh-slot assignment against a seeded host.)
@@ -243,10 +291,10 @@ public static class SelfTest
                         || join2.Neighbors[0].MachineId != 1 || join2.Neighbors[0].Name != "SELFTEST-PAIRHOST"
                         || join2.Key != newKey)
                         step10.Add($"re-pair did not update in place: id={join2.MachineId} neighbors={join2.Neighbors.Count} keyOk={join2.Key == newKey}");
-                    // The HOST's record must show the refreshed name on the SAME slot.
+                    // The HOST's record must show the refreshed name on the SAME cell.
                     NeighborConfig? hostSlot = hostCfg.Neighbors.FirstOrDefault(n => n.MachineId == 2);
-                    if (hostCfg.Neighbors.Count != 1 || hostSlot == null || hostSlot.Name != "SELFTEST-JOINER2" || hostSlot.Side != NeighborSide.Left)
-                        step10.Add($"host slot not refreshed in place: count={hostCfg.Neighbors.Count} name={(hostSlot?.Name ?? "?")} side={(hostSlot?.Side.ToString() ?? "?")}");
+                    if (hostCfg.Neighbors.Count != 1 || hostSlot == null || hostSlot.Name != "SELFTEST-JOINER2" || hostSlot.GridX != -1 || hostSlot.GridY != 0)
+                        step10.Add($"host slot not refreshed in place: count={hostCfg.Neighbors.Count} name={(hostSlot?.Name ?? "?")} cell=({hostSlot?.GridX},{hostSlot?.GridY})");
 
                     // 10c: wrong pairId must be DENIED and leave the joiner's config untouched.
                     PairOffer bogus = new() { PairId = "deadbeefdeadbeef", Name = "X", Endpoint = direct.Endpoint };
@@ -269,9 +317,10 @@ public static class SelfTest
                 failures.AddRange(step10.Select(s => "step10: " + s));
             }
 
-            // 10e: fresh-slot assignment with occupied ids/sides — a second
-            // host window whose config already holds ids 2,3 (sides Left,
-            // Right) on other machines must hand the joiner id 4 on Up.
+            // 10e: fresh-cell assignment with occupied ids/cells — a second
+            // host window whose config already holds ids 2,3 on cells
+            // (-1,0)/(1,0) (the old Left/Right sides) must hand the joiner
+            // id 4 at cell (0,-1) (Up — next in preference order).
             {
                 List<string> step10e = new();
                 AppConfig host2Cfg = new()
@@ -281,8 +330,8 @@ public static class SelfTest
                     SavePathOverride = TestConfigPath("pairhost2"),
                     Neighbors =
                     {
-                        new NeighborConfig { Side = NeighborSide.Left, MachineId = 2, Host = "10.88.0.2", Name = "TAKEN-2", Port = 15202 },
-                        new NeighborConfig { Side = NeighborSide.Right, MachineId = 3, Host = "10.88.0.3", Name = "TAKEN-3", Port = 15203 },
+                        new NeighborConfig { GridX = -1, GridY = 0, MachineId = 2, Host = "10.88.0.2", Name = "TAKEN-2", Port = 15202 },
+                        new NeighborConfig { GridX = 1, GridY = 0, MachineId = 3, Host = "10.88.0.3", Name = "TAKEN-3", Port = 15203 },
                     },
                 };
                 string newKey2 = "second-window-key-e2e-0987654321";
@@ -307,17 +356,18 @@ public static class SelfTest
                         // The HOST assigned the joiner its id (first free: 4).
                         if (join4.MachineId != 4) step10e.Add($"expected host-assigned id 4 (2,3 taken), got {join4.MachineId}");
                         if (join4.Key != newKey2) step10e.Add("second window key not installed");
-                        if (join4.Neighbors.Count != 1 || join4.Neighbors[0].MachineId != 1 || join4.Neighbors[0].Host != "127.0.0.1")
-                            step10e.Add($"joiner neighbor entry wrong: count={join4.Neighbors.Count}");
+                        if (join4.Neighbors.Count != 1 || join4.Neighbors[0].MachineId != 1 || join4.Neighbors[0].Host != "127.0.0.1"
+                            || join4.Neighbors[0].GridX != 0 || join4.Neighbors[0].GridY != 1)
+                            step10e.Add($"joiner neighbor entry wrong: count={join4.Neighbors.Count} cell=({join4.Neighbors.FirstOrDefault()?.GridX},{join4.Neighbors.FirstOrDefault()?.GridY})");
                         // The HOST's record of the joiner must use the first
-                        // FREE side (Up — Left/Right were seeded as taken).
+                        // FREE cell ((0,-1) = Up — (-1,0)/(1,0) were seeded).
                         NeighborConfig? hostView = host2Cfg.Neighbors.FirstOrDefault(n => n.MachineId == 4);
                         if (host2Cfg.Neighbors.Count != 3 || hostView == null)
                             step10e.Add($"host did not record the joiner (neighbors={host2Cfg.Neighbors.Count})");
-                        else if (hostView.Side != NeighborSide.Up)
-                            step10e.Add($"host assigned side {hostView.Side}, expected Up (Left,Right taken)");
+                        else if (hostView.GridX != 0 || hostView.GridY != -1)
+                            step10e.Add($"host assigned cell ({hostView.GridX},{hostView.GridY}), expected (0,-1) (Left,Right taken)");
                     }
-                    Console.WriteLine((step10e.Count == 0 ? "PASS" : "FAIL") + "  step10e: id/side assignment skips occupied slots (id 4, side Up)");
+                    Console.WriteLine((step10e.Count == 0 ? "PASS" : "FAIL") + "  step10e: id/cell assignment skips occupied cells (id 4, cell (0,-1))");
                     failures.AddRange(step10e.Select(s => "step10e: " + s));
                 }
                 finally { host2.Dispose(); }
@@ -507,6 +557,7 @@ public static class SelfTest
 
     private static AppConfig MakeConfig(uint id, string name, int port, uint neighborId, string neighborName, int neighborPort, NeighborSide side)
     {
+        (int gx, int gy) = NeighborConfig.CellForSide(side);
         AppConfig cfg = new()
         {
             MachineId = id,
@@ -517,7 +568,7 @@ public static class SelfTest
             FirstRun = false,
             Neighbors =
             {
-                new NeighborConfig { Side = side, MachineId = neighborId, Host = "127.0.0.1", Name = neighborName, Port = (uint)neighborPort },
+                new NeighborConfig { GridX = gx, GridY = gy, MachineId = neighborId, Host = "127.0.0.1", Name = neighborName, Port = (uint)neighborPort },
             },
         };
         cfg.SavePathOverride = TestConfigPath($"cfg-{id}");

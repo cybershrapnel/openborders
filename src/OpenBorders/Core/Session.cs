@@ -546,8 +546,8 @@ public sealed class Session : IInputSink
         NeighborSide s = side.Value;
         if (s == _suppressSide) return; // hysteresis
 
-        NeighborConfig? neighbor = _cfg.Neighbors.FirstOrDefault(n => n.IsConfigured && n.Side == s);
-        if (neighbor == null) return; // no machine on that side
+        NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, s);
+        if (neighbor == null) return; // no machine in that direction
 
         if (_mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
         {
@@ -614,15 +614,17 @@ public sealed class Session : IInputSink
             if (!Native.GetCursorPos(out Native.POINT pt)) return;
             Native.RECT d = Native.GetVirtualDesktopBounds();
 
-            NeighborSide? side = null;
-            if (pt.x >= d.right - 1) side = NeighborSide.Right;
-            else if (pt.x <= d.left + 1) side = NeighborSide.Left;
-            else if (pt.y >= d.bottom - 1) side = NeighborSide.Down;
-            else if (pt.y <= d.top + 1) side = NeighborSide.Up;
-            if (side == null) return;
+            NeighborSide? sideOpt = null;
+            if (pt.x >= d.right - 1) sideOpt = NeighborSide.Right;
+            else if (pt.x <= d.left + 1) sideOpt = NeighborSide.Left;
+            else if (pt.y >= d.bottom - 1) sideOpt = NeighborSide.Down;
+            else if (pt.y <= d.top + 1) sideOpt = NeighborSide.Up;
+            if (sideOpt == null) return;
+            NeighborSide side = sideOpt.Value; // explicit local — flow analysis
+            // does not reliably narrow the compared nullable below.
             if (side == _suppressSide) return;
 
-            NeighborConfig? neighbor = _cfg.Neighbors.FirstOrDefault(n => n.IsConfigured && n.Side == side);
+            NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, side);
             if (neighbor == null || neighbor.MachineId == _cfg.MachineId) return;
             if (_mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
                 return;
@@ -641,16 +643,16 @@ public sealed class Session : IInputSink
             }
 
             int ratioX, ratioY;
-            switch (side.Value)
+            switch (side)
             {
                 case NeighborSide.Right: ratioX = 512; ratioY = (int)((long)(pt.y - refTop) * 65535 / refH); break;
                 case NeighborSide.Left: ratioX = 65000; ratioY = (int)((long)(pt.y - refTop) * 65535 / refH); break;
                 case NeighborSide.Down: ratioY = 512; ratioX = (int)((long)(pt.x - refLeft) * 65535 / refW); break;
                 default: ratioY = 65000; ratioX = (int)((long)(pt.x - refLeft) * 65535 / refW); break;
             }
-            int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, side.Value, myMon);
+            int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, side, myMon);
 
-            _suppressSide = side.Value;
+            _suppressSide = side;
             _suppressAnchorX = pt.x;
             _suppressAnchorY = pt.y;
             _pendingGrantTarget = neighbor.MachineId;

@@ -247,13 +247,31 @@ public sealed class TrayApp : ApplicationContext
         _switchMenu.DropDownItems.Clear();
         foreach (NeighborConfig n in _cfg.Neighbors.Where(n => n.IsConfigured))
         {
-            ToolStripMenuItem item = new($"{n.Name} (machine {n.MachineId}, {n.Side})");
+            ToolStripMenuItem item = new($"{n.Name} (machine {n.MachineId}, {RelLabel(n)})");
             uint id = n.MachineId;
             item.Tag = id; // RefreshTooltip matches on this for enablement
             item.Click += (_, _) => _session?.RequestFocusTo(id);
             _switchMenu.DropDownItems.Add(item);
         }
     }
+
+    /// <summary>Jump focus to a machine (hub matrix: double-click a chip).</summary>
+    internal void FocusMachine(uint id) => _session?.RequestFocusTo(id);
+
+    /// <summary>Human-friendly grid position for menus ("right", "up-left", …).</summary>
+    static string RelLabel(NeighborConfig n) => (n.GridX, n.GridY) switch
+    {
+        (0, -1) => "above",
+        (0, 1) => "below",
+        (-1, 0) => "left",
+        (1, 0) => "right",
+        (-1, -1) => "up-left",
+        (1, -1) => "up-right",
+        (-1, 1) => "down-left",
+        (1, 1) => "down-right",
+        (_, 0) => n.GridX > 0 ? "far right" : "far left",
+        _ => $"cell {n.GridX},{n.GridY}",
+    };
 
     private void RefreshTooltip()
     {

@@ -202,18 +202,18 @@ public sealed class PairingManager : IDisposable
 
             byte[] joinPub = Convert.FromBase64String(msg.Pub);
 
-            // ---- id + side assignment (host is authoritative for the grid) ----
+            // ---- id + cell assignment (host is authoritative for the grid) ----
             uint assignedId;
-            NeighborSide side;
+            int cellX, cellY;
             lock (_joinsLock)
             {
-                // Re-pair of a known machine (same endpoint): keep its id/side.
+                // Re-pair of a known machine (same endpoint): keep its id/cell.
                 NeighborConfig? existing = _cfg.Neighbors.FirstOrDefault(
                     n => n.Host.Trim() == remote.Address.ToString() || n.Name == req.Name);
                 if (existing != null && existing.IsConfigured)
                 {
                     assignedId = existing.MachineId;
-                    side = existing.Side;
+                    (cellX, cellY) = (existing.GridX, existing.GridY);
                     existing.Name = req.Name;
                     existing.Port = (uint)(msg.MyPort ?? 0);
                 }
@@ -221,12 +221,13 @@ public sealed class PairingManager : IDisposable
                 {
                     assignedId = AssignMachineId();
                     if (assignedId == 0) throw new PairingException("grid full: no free machine id (max 254)");
-                    NeighborSide? freeSide = FirstFreeSide();
-                    if (freeSide == null) throw new PairingException("grid full: all four sides taken (remove a machine first)");
-                    side = freeSide.Value;
+                    (int fx, int fy)? freeCell = FirstFreeCell();
+                    if (freeCell == null) throw new PairingException("grid full: all matrix positions taken (remove a machine first)");
+                    (cellX, cellY) = freeCell.Value;
                     _cfg.Neighbors.Add(new NeighborConfig
                     {
-                        Side = side,
+                        GridX = cellX,
+                        GridY = cellY,
                         MachineId = assignedId,
                         Host = remote.Address.ToString(),
                         Name = req.Name,
@@ -250,6 +251,8 @@ public sealed class PairingManager : IDisposable
                 Port = _cfg.Port,
                 AssignedId = assignedId,
                 Rotated = rotatesKey,
+                GridX = cellX,
+                GridY = cellY,
             };
             byte[] wrapped = PairingCrypto.Wrap(wrapKey,
                 PairingCrypto.AadFor(_pairId, nonce),
@@ -265,7 +268,7 @@ public sealed class PairingManager : IDisposable
                 Wrap = Convert.ToBase64String(wrapped),
             });
 
-            log($"pairing: granted {req.Name} ({req.Endpoint}) as machine {assignedId} on side {side}");
+            log($"pairing: granted {req.Name} ({req.Endpoint}) as machine {assignedId} at cell ({cellX},{cellY})");
         }
         catch (Exception ex)
         {
@@ -298,12 +301,22 @@ public sealed class PairingManager : IDisposable
         return 0;
     }
 
-    private NeighborSide? FirstFreeSide()
+    /// <summary>First free matrix cell in placement-preference order: the
+    /// legacy v2.0.0 sides (Left, Right, Up, Down) first, then the four
+    /// corners, then the outer-row cells. The editor lattice is x:-2..2,
+    /// y:-1..1 — 14 placeable cells around this machine.</summary>
+    private (int X, int Y)? FirstFreeCell()
     {
-        var used = new HashSet<NeighborSide>(_cfg.Neighbors.Where(n => n.IsConfigured).Select(n => n.Side));
-        NeighborSide[] order = { NeighborSide.Left, NeighborSide.Right, NeighborSide.Up, NeighborSide.Down };
-        foreach (NeighborSide s in order)
-            if (!used.Contains(s)) return s;
+        var used = new HashSet<(int, int)>(
+            _cfg.Neighbors.Where(n => n.IsConfigured).Select(n => (n.GridX, n.GridY)));
+        (int, int)[] order =
+        {
+            (-1, 0), (1, 0), (0, -1), (0, 1),
+            (-1, -1), (1, -1), (-1, 1), (1, 1),
+            (-2, 0), (2, 0), (-2, -1), (2, -1), (-2, 1), (2, 1),
+        };
+        foreach ((int x, int y) in order)
+            if (!used.Contains((x, y))) return (x, y);
         return null;
     }
 
@@ -482,18 +495,37 @@ public sealed class PairingManager : IDisposable
                 existing.Host = hostIp;
                 existing.Port = (uint)grant.Port;
             }
-            else
+            else if (grant.GridX != null && grant.GridY != null)
             {
-                var used = new HashSet<NeighborSide>(myCfg.Neighbors.Where(n => n.IsConfigured).Select(n => n.Side));
-                NeighborSide[] order = { NeighborSide.Left, NeighborSide.Right, NeighborSide.Up, NeighborSide.Down };
-                NeighborSide? freeSide = null;
-                foreach (NeighborSide s in order)
-                    if (!used.Contains(s)) { freeSide = s; break; }
-                if (freeSide == null)
-                    return (false, "all four neighbor sides are full on this machine — remove one in Setup, then re-join", null);
+                // The host told us which cell it placed us at (host-relative).
+                // From here the host sits at the NEGATED cell — this is what
+                // makes both machines agree on geometry. (v2.0.0 had each
+                // side pick its own first-free side, which could disagree.)
                 myCfg.Neighbors.Add(new NeighborConfig
                 {
-                    Side = freeSide.Value,
+                    GridX = -grant.GridX.Value,
+                    GridY = -grant.GridY.Value,
+                    MachineId = grant.HostId,
+                    Host = hostIp,
+                    Name = grant.HostName,
+                    Port = (uint)grant.Port,
+                });
+            }
+            else
+            {
+                // Legacy host (pre-grid build): fall back to first-free-cell.
+                var used = new HashSet<(int, int)>(
+                    myCfg.Neighbors.Where(n => n.IsConfigured).Select(n => (n.GridX, n.GridY)));
+                (int, int)[] order = { (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1) };
+                (int, int)? free = null;
+                foreach ((int x, int y) in order)
+                    if (!used.Contains((x, y))) { free = (x, y); break; }
+                if (free == null)
+                    return (false, "this machine's matrix is full — remove a neighbor, then re-join", null);
+                myCfg.Neighbors.Add(new NeighborConfig
+                {
+                    GridX = free.Value.Item1,
+                    GridY = free.Value.Item2,
                     MachineId = grant.HostId,
                     Host = hostIp,
                     Name = grant.HostName,
@@ -556,6 +588,11 @@ public sealed class JoinGrant
     public int Port { get; set; } = AppConfig.DefaultPort;
     public uint AssignedId { get; set; }
     public bool Rotated { get; set; }
+    /// <summary>Host-assigned grid cell (HOST-relative) for the joiner. The
+    /// joiner stores the host at the negated cell. Null = legacy host
+    /// (pre-grid build); the joiner then falls back to first-free-cell.</summary>
+    public int? GridX { get; set; }
+    public int? GridY { get; set; }
 }
 
 /// <summary>One joiner the host saw (UI list + self-test observability).</summary>

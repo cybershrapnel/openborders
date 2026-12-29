@@ -123,7 +123,7 @@ public sealed class PairJoinForm : Form
                     MessageBox.Show(this,
                         $"Joined {offer.Name}!\n\n{result.message}\n\n" +
                         "This machine will now connect automatically.\n" +
-                        "(You can adjust which side this machine sits on later in Setup.)",
+                        "(You can drag this machine to any cell of the matrix later.)",
                         "Join a PC", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     DialogResult = DialogResult.OK;
                     Close();

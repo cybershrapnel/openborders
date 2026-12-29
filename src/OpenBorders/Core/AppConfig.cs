@@ -14,7 +14,19 @@ public enum NeighborSide
 /// <summary>One configured neighbor machine in the grid.</summary>
 public sealed class NeighborConfig
 {
-    public NeighborSide Side { get; set; }
+    /// <summary>Grid column offset from this machine (negative = left,
+    /// positive = right). The matrix editor lays machines out on a 5x3 lattice
+    /// (x: -2..2, y: -1..1), so grids can form horizontal/vertical lines and
+    /// L-shapes — not just four neighbor slots like the original MWB matrix.</summary>
+    public int GridX { get; set; }
+    /// <summary>Grid row offset (screen coordinates: negative = up, positive = down).</summary>
+    public int GridY { get; set; }
+
+    /// <summary>Legacy v2.0.0 "side" field. Read once for migration into a
+    /// grid cell, then dropped (nulls are not written). Never set by new code.</summary>
+    [JsonPropertyName("side")]
+    public NeighborSide? LegacySide { get; set; }
+
     /// <summary>Machine id 1..254, unique across the whole grid.</summary>
     public uint MachineId { get; set; }
     /// <summary>IP address or DNS/NetBIOS name of the neighbor.</summary>
@@ -26,6 +38,29 @@ public sealed class NeighborConfig
     public uint Port { get; set; }
 
     public bool IsConfigured => MachineId != 0 && Host.Trim().Length > 0;
+
+    /// <summary>Direction from this machine toward the neighbor, derived from
+    /// the grid position. Diagonal cells resolve to the dominant axis. Used for
+    /// labels/menus and legacy compatibility — actual edge handoff goes through
+    /// MonitorTopology.PickNeighborForExit, which is alignment-aware.</summary>
+    public NeighborSide Side => (GridX, GridY) switch
+    {
+        (_, 0) when GridX != 0 => GridX > 0 ? NeighborSide.Right : NeighborSide.Left,
+        (_, 0) => NeighborSide.Left, // (0,0) would be our own cell; stable fallback
+        (0, _) when GridY != 0 => GridY > 0 ? NeighborSide.Down : NeighborSide.Up,
+        _ => Math.Abs(GridX) >= Math.Abs(GridY)
+            ? (GridX > 0 ? NeighborSide.Right : NeighborSide.Left)
+            : (GridY > 0 ? NeighborSide.Down : NeighborSide.Up),
+    };
+
+    /// <summary>Legacy side → grid cell (migration + self-test seeding).</summary>
+    public static (int X, int Y) CellForSide(NeighborSide side) => side switch
+    {
+        NeighborSide.Left => (-1, 0),
+        NeighborSide.Right => (1, 0),
+        NeighborSide.Up => (0, -1),
+        _ => (0, 1), // Down (screen y+ is down)
+    };
 }
 
 /// <summary>
@@ -74,7 +109,11 @@ public sealed class AppConfig
             {
                 string json = File.ReadAllText(ConfigPath);
                 AppConfig? cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
-                if (cfg != null) return cfg;
+                if (cfg != null)
+                {
+                    MigrateGrid(cfg);
+                    return cfg;
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
@@ -105,8 +144,23 @@ public sealed class AppConfig
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         Converters = { new JsonStringEnumConverter() },
     };
+
+    /// <summary>v2.0.0 configs stored one "side" per neighbor. Convert those to
+    /// grid cells (Left→(-1,0), Right→(1,0), Up→(0,-1), Down→(0,1)) so old
+    /// grids keep working on top of the line/L-capable placement model. Runs
+    /// on every Load; the legacy field is dropped on the next Save.</summary>
+    internal static void MigrateGrid(AppConfig cfg)
+    {
+        foreach (NeighborConfig n in cfg.Neighbors)
+        {
+            if (n.GridX == 0 && n.GridY == 0 && n.LegacySide != null)
+                (n.GridX, n.GridY) = NeighborConfig.CellForSide(n.LegacySide.Value);
+            n.LegacySide = null;
+        }
+    }
 
     /// <summary>Generate a 20-char key from unambiguous character sets
     /// (no 0/O, 1/l/I, no quotes) so it can be read aloud or typed by hand —
@@ -144,15 +198,17 @@ public sealed class AppConfig
             problems.Add("This machine needs a name.");
 
         var seenIds = new HashSet<uint> { MachineId };
-        var seenSides = new HashSet<NeighborSide>();
+        var seenCells = new HashSet<(int, int)>();
         foreach (NeighborConfig n in Neighbors.Where(n => n.IsConfigured))
         {
             if (n.MachineId == 0 || n.MachineId > 254)
                 problems.Add($"Neighbor '{n.Name}' has an invalid machine id.");
             else if (!seenIds.Add(n.MachineId))
                 problems.Add($"Machine id {n.MachineId} is used by more than one machine in the grid.");
-            if (!seenSides.Add(n.Side))
-                problems.Add($"Two neighbors are assigned to the {n.Side} side. Each side takes one machine.");
+            if (n.GridX == 0 && n.GridY == 0)
+                problems.Add($"Neighbor '{n.Name}' sits on this machine's own cell — move it in the matrix.");
+            else if (!seenCells.Add((n.GridX, n.GridY)))
+                problems.Add($"Two neighbors occupy cell ({n.GridX},{n.GridY}) — drag one to a different cell.");
             if (n.Host.Trim().Length == 0)
                 problems.Add($"Neighbor '{n.Name}' has no host (IP or name).");
         }
