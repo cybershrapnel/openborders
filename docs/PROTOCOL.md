@@ -264,7 +264,40 @@ host (PairingManager.StartHost)              joiner (PairingManager.JoinAt)
 - Firewall: `Program.cs` adds best-effort rules at startup (TCP grid port +
   UDP 15201, add-only-if-missing, needs admin to stick).
 
-## 11. Versioning rules
+## 11. Virtual screens (sideband, TCP grid port + 102)
+
+View-only live streaming of a machine's monitors to key-holding peers.
+Deliberately **off the mesh link**: video must never add latency to input
+handoff, so it gets its own TCP listener on `grid port + 102` (15200 →
+15302) and its own framing.
+
+```
+viewer (ScreenClient)                        host (ScreenServer)
+  │ ── len | Enc([ver=1][u32 myId], "ob-screen-hello") ──▶ │  auth gate:
+  │                                                          │  decrypt fails ⇒ close;
+  │ ◀──────── len | Enc(monitor list JSON, "ob-screen-ack") │  nothing leaks
+  │ ── len | Enc([1=view][u32 monitorIdx], "ob-screen-cmd") ▶ │
+  │ ◀──────── len | Enc(jpeg, "ob-screen-frame") ─────────── │  ~20 fps, q65
+  │ ── len | Enc([0=quit]|[2=stop], "ob-screen-cmd") ──────▶ │
+```
+
+- **Auth = the grid key.** Key derivation and AES-256-GCM are the same
+  `CryptoSession` as the mesh (PBKDF2 of the grid key), with per-class AADs
+  (`ob-screen-hello` / `-ack` / `-cmd` / `-frame`). The hello is encrypted
+  *before* the server reveals anything — a wrong-key peer is refused at the
+  gate and never sees the monitor list (self-test step 11 asserts both
+  directions).
+- **Framing:** every message is `[u32 LE len][ciphertext]`; length caps:
+  hello/cmd 4 KiB, ack 1 MiB, frame 8 MiB. Commands: `0`=quit,
+  `1`=view (+ `u32 LE` monitor index; replaces any current capture),
+  `2`=stop. Frames are JPEG q65 from GDI `CopyFromScreen` at ~20 fps, one
+  capture task per viewer connection (dedupe is a later optimization).
+- **Firewall:** `Program.cs` adds a best-effort rule for the sideband port
+  alongside the grid/pairing rules.
+- Not part of the mesh protocol: no new `PacketType`s, no topology exchange —
+  the viewer learns the peer's layout from the encrypted ack.
+
+## 12. Versioning rules
 
 1. Additive changes (new packet type, new payload field at the end) → keep
    the current version; old peers ignore what they don't know.

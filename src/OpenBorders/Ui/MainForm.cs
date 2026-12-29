@@ -80,7 +80,7 @@ public sealed class MainForm : Form
             BackColor = BarBg,
         };
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 400f));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 330f));
 
         FlowLayoutPanel buttons = new()
         {
@@ -93,6 +93,7 @@ public sealed class MainForm : Form
         buttons.Controls.Add(MakeButton("Pair new PC…", (_, _) => _tray.ShowPairHost()));
         buttons.Controls.Add(MakeButton("Join a PC…", (_, _) => _tray.ShowPairJoin()));
         buttons.Controls.Add(MakeButton("Rotate key…", (_, _) => _tray.RotateKey()));
+        buttons.Controls.Add(MakeButton("Screens…", (_, _) => _tray.ShowScreens()));
         buttons.Controls.Add(MakeButton("Settings…", (_, _) => _tray.ShowSetup()));
         buttons.Controls.Add(MakeButton("Exit", (_, _) => { _reallyClose = true; _tray.ExitApp(); }));
 

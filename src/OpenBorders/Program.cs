@@ -74,6 +74,8 @@ internal static class Program
                 $"dir=in action=allow protocol=TCP localport={port}");
             EnsureFirewallRule("OpenBorders pairing (UDP 15201)",
                 "dir=in action=allow protocol=UDP localport=15201");
+            EnsureFirewallRule($"OpenBorders screens (TCP {port + 102})",
+                $"dir=in action=allow protocol=TCP localport={port + 102}");
         }
         catch { /* best effort — never block startup */ }
     }

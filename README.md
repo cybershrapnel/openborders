@@ -5,12 +5,16 @@ keyboard and clipboard across multiple Windows PCs. Built from scratch in
 C#/.NET 10 after a full reverse-engineering teardown of the original MWB
 installation on this machine (see `docs/RE-FINDINGS.md`).
 
-**Status: working — v2.** All 10 self-test steps pass end-to-end (mesh +
-key-proof handshake, edge handoff, mouse/keyboard forwarding, clipboard sync,
-focus take-back, ALL mode, monitor-topology math, pairing crypto, and a full
-LAN-pairing E2E on loopback). v2 adds one-click LAN pairing (no more
+**Status: working — v2 + virtual screens.** All self-test steps pass
+end-to-end (mesh + key-proof handshake, edge handoff, mouse/keyboard
+forwarding, clipboard sync, focus take-back, ALL mode, monitor-topology
+math, pairing crypto, LAN-pairing E2E, grid placement, and a live
+screen-streaming E2E on loopback). v2 added one-click LAN pairing (no more
 re-typing the key on every machine), one-click key rotation, and
-monitor-aware handoff landing. Verified on this PC 2026-12-29.
+monitor-aware handoff landing; the UI was rebuilt since (dark matrix hub,
+free 5×3 grid placement, dark settings page); **virtual screens v1** streams
+a paired machine's monitor live over an encrypted sideband. Verified on this
+PC 2026-12-29.
 
 ```
  ┌────────────┐   mouse/keyboard/clipboard   ┌────────────┐
@@ -35,11 +39,13 @@ First launch opens the **setup wizard**:
 2. A security key is auto-generated — **the same key must be entered on every
    machine** in the grid (it's the only shared secret; think of it as MWB's
    "security key").
-3. Assign up to 4 neighbors to screen sides (Left/Right/Up/Down) with their
-   host (IP or name), id and side.
+3. Placement happens on the **matrix hub**: each paired machine is a chip you
+   can drop on any cell of a 5×3 grid around this PC — straight lines,
+   L-shapes, corners, diagonals (not just the old 4 sides). Double-click an
+   empty cell to pair a new machine there.
 4. Save → the app minimizes to the system tray. Right-click the tray icon for
-   status, per-neighbor "Switch to", All-PC mode, clipboard toggle, setup and
-   exit.
+   status, per-neighbor "Switch to", All-PC mode, clipboard toggle, virtual
+   screens, setup and exit.
 
 ### Adding a machine (v2 — no key re-typing)
 
@@ -60,6 +66,22 @@ You never hand-type the shared key again:
 *online* machine gets the new key over the wire and reconnects by itself.
 Machines that were offline keep the old key and re-join with a pairing
 window.
+
+### Virtual screens (v1 — view-only live monitor streaming)
+
+Tray → **"Virtual screens…"** (or the hub's **Screens…** button) opens a
+viewer: pick a machine on the grid, pick one of its monitors, and watch it
+live in a window. The peer captures that monitor (~20 fps JPEG) and streams
+it over a **sideband TCP port (its grid port + 102, default 15302)** —
+deliberately not the mesh link, so video never adds latency to input
+handoff. Every frame is AES-256-GCM encrypted with the grid key (same trust
+root as the mesh), and the connection opens with an *encrypted hello*: a
+machine without the key is refused before it even learns your monitor layout.
+
+v1 scope: view-only (no input passthrough into the remote screen yet), one
+capture task per viewer connection. True OS-level "extended display" (the
+peer showing up as a real monitor) needs an IddCx virtual-display driver —
+a separate project.
 
 Port **15200** was chosen deliberately: the real MWB uses 15100/15101, so both
 apps can run side by side during the transition.
@@ -108,8 +130,9 @@ input hooks off, real message pump) and verifies the whole stack:
 | 9 | Pairing crypto: ECDH symmetry, grant round-trip, wrong-nonce/pairId/tamper/truncation all denied |
 | 10 | LAN pairing E2E on loopback: real pairing window, join installs key + id/side, re-pair updates in place, wrong-pairId denied, broadcast discovery |
 | 10e | Slot assignment: joiner gets the first FREE id and side when earlier slots are taken |
+| 11 | Virtual screens: real monitor capture → encrypted sideband stream → JPEG decode + wrong-key refusal at the hello gate |
 
-Steps 8–10 run **before** the mesh (pure logic + loopback UDP) and every
+Steps 8–11 run **before** the mesh (pure logic + loopback UDP) and every
 test config writes to a temp dir — the self-test can never touch your real
 `%APPDATA%\OpenBorders\config.json`.
 
@@ -137,12 +160,12 @@ openborders/
 └── src/OpenBorders/
     ├── OpenBorders.csproj       # net10.0-windows, WinForms, x64
     ├── Program.cs               # entry: --selftest | tray app | first-run wizard | firewall rules
-    ├── SelfTest.cs              # two-session end-to-end test + v2 steps 8-10
+    ├── SelfTest.cs              # two-session end-to-end test + steps 8-11
     ├── Protocol/                # PacketType, Packet (24B header, v2 types 17-19), CryptoSession (AES-GCM)
-    ├── Net/                     # PeerLink (one TCP peer), Mesh (listener + dialing)
+    ├── Net/                     # PeerLink (one TCP peer), Mesh (listener + dialing), ScreenServer + ScreenClient (virtual-screens sideband)
     ├── Core/                    # Session (the brain), AppConfig (JSON config), ClipboardSync, PairingManager (LAN pairing + key wrap)
     ├── Input/                   # Native (SendInput/Win32), Injector, InputHooks (LL hooks), MonitorTopology (v2 layouts + landing)
-    └── Ui/                      # SetupForm (wizard), TrayApp (notify icon), PairHostForm + PairJoinForm (v2 pairing UI)
+    └── Ui/                      # MatrixPanel (5×3 grid hub), SetupForm (dark settings), ScreenViewForm (virtual screens), TrayApp, PairHostForm + PairJoinForm, Theme
 ```
 
 ## Feature comparison vs. the original MWB
@@ -153,8 +176,9 @@ openborders/
 | Shared security key | ✓ | ✓ (AES-256-**GCM**, MWB uses fixed-IV AES) |
 | Adding a machine | re-type key + ids on every PC | ✓ **one-click LAN pairing window** (ECDH-wrapped key delivery, time-boxed) |
 | Key rotation | re-type everywhere | ✓ **one click**; online peers sync over the wire, offline re-join |
-| Edge handoff + screen matrix | ✓ 4 sides | ✓ 4 sides |
+| Edge handoff + screen matrix | ✓ 4 sides | ✓ **free 5×3 grid** (lines, L-shapes, corners, diagonals) |
 | Multi-monitor handoff | treats desktop as one canvas | ✓ **monitor-aware landing** (per-machine topology exchange; lands on the right monitor) |
+| Live screen view of a paired PC | ✗ | ✓ **virtual screens v1** (encrypted sideband, ~20 fps, view-only) |
 | All-PC mode (Ctrl×4) | ✓ | ✓ |
 | Hotkeys Ctrl+Alt+F1..F4 / S / Q, Win+L take-back | partial | ✓ |
 | Clipboard sync (text + image) | ✓ + drag-drop relay | ✓ (text + image; **no drag-drop relay yet**) |

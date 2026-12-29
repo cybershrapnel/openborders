@@ -57,6 +57,9 @@ public sealed class TrayApp : ApplicationContext
         ToolStripMenuItem rotateItem = new("Rotate security key…");
         rotateItem.Click += (_, _) => RotateKey();
         _menu.Items.Add(rotateItem);
+        ToolStripMenuItem screensItem = new("Virtual screens…");
+        screensItem.Click += (_, _) => ShowScreens();
+        _menu.Items.Add(screensItem);
         _menu.Items.Add(new ToolStripSeparator());
         ToolStripMenuItem setup = new("Setup…");
         setup.Click += (_, _) => ShowSetup();
@@ -253,6 +256,18 @@ public sealed class TrayApp : ApplicationContext
             item.Click += (_, _) => _session?.RequestFocusTo(id);
             _switchMenu.DropDownItems.Add(item);
         }
+    }
+
+    // ---- virtual screens ----
+    private readonly List<ScreenViewForm> _screenForms = new();
+
+    /// <summary>Open a virtual-screens viewer (non-modal; several allowed).</summary>
+    internal void ShowScreens()
+    {
+        ScreenViewForm f = new(_cfg);
+        f.FormClosed += (_, _) => _screenForms.Remove(f);
+        _screenForms.Add(f);
+        f.Show();
     }
 
     /// <summary>Jump focus to a machine (hub matrix: double-click a chip).</summary>

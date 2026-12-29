@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using OpenBorders.Core;
 using OpenBorders.Input;
+using OpenBorders.Net;
 using OpenBorders.Protocol;
 
 namespace OpenBorders;
@@ -371,6 +372,66 @@ public static class SelfTest
                     failures.AddRange(step10e.Select(s => "step10e: " + s));
                 }
                 finally { host2.Dispose(); }
+            }
+
+            // 11: virtual screens E2E — the host captures a real monitor and
+            // streams encrypted JPEG frames to a loopback viewer; a wrong grid
+            // key must be refused at the encrypted-hello gate.
+            {
+                List<string> step11 = new();
+                AppConfig scrCfg = new()
+                {
+                    MachineId = 11, MachineName = "SELFTEST-SCREEN", Port = 15400,
+                    Key = "***", FirstRun = false,
+                    SavePathOverride = TestConfigPath("screen-host"),
+                };
+                ScreenServer? srv = null;
+                try
+                {
+                    srv = new ScreenServer(scrCfg);
+                    srv.Start();
+                    Thread.Sleep(200); // listener up
+
+                    ScreenClient cli = new("127.0.0.1", ScreenServer.PortFor(15400), scrCfg.Key);
+                    ScreenClient.MonitorInfo[] mons = cli.Handshake(12);
+                    if (mons.Length == 0) step11.Add("handshake returned no monitors");
+                    int pick = Array.FindIndex(mons, m => m.IsPrimary);
+                    if (pick < 0) pick = 0;
+                    List<byte[]> frames = new();
+                    object frameLock = new();
+                    cli.Frame += f => { lock (frameLock) { if (frames.Count < 3) frames.Add(f); } };
+                    cli.StartView(pick);
+                    for (int i = 0; i < 50; i++) // first frame within ~5 s (20 fps capture)
+                    {
+                        lock (frameLock) { if (frames.Count > 0) break; }
+                        Thread.Sleep(100);
+                    }
+                    if (frames.Count == 0) step11.Add("no frames received within 5 s");
+                    else
+                    {
+                        using MemoryStream ms = new(frames[0]);
+                        using Image img = Image.FromStream(ms);
+                        if (img.Width <= 0 || img.Height <= 0) step11.Add("frame is not a decodable image");
+                        else if (Math.Abs(img.Width - mons[pick].Width) > 2 || Math.Abs(img.Height - mons[pick].Height) > 2)
+                            step11.Add($"frame {img.Width}x{img.Height} != requested monitor {mons[pick].Width}x{mons[pick].Height}");
+                    }
+                    cli.Dispose();
+
+                    // Wrong key: the encrypted-hello gate must refuse the peer.
+                    ScreenClient bad = new("127.0.0.1", ScreenServer.PortFor(15400), "wrong-key-wrong-key-wrong-ke…");
+                    try
+                    {
+                        bad.Handshake(13, 3000);
+                        step11.Add("wrong key was ACCEPTED — hello gate is not enforcing");
+                    }
+                    catch { /* expected: refused */ }
+                    bad.Dispose();
+                }
+                catch (Exception ex) { step11.Add("exception: " + ex.Message); }
+                finally { srv?.Dispose(); }
+                Console.WriteLine((step11.Count == 0 ? "PASS" : "FAIL") + "  step11: virtual screens (capture -> stream -> decode + wrong-key refusal)");
+                foreach (string s in step11) Console.WriteLine("      - " + s);
+                failures.AddRange(step11.Select(s => "step11: " + s));
             }
 
             sa.Start(installInputHooks: false);

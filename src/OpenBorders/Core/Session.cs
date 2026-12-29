@@ -62,6 +62,7 @@ public sealed class Session : IInputSink
     // ---- multi-monitor topology (v2) ----
     private List<MonitorRect> _myMonitors = new();                 // my layout, wire order
     private readonly Dictionary<uint, List<MonitorRect>> _peerTopology = new(); // peer id -> their published layout
+    private ScreenServer? _screenServer; // virtual-screens sideband (grid port + 102)
 
     // ---- movement tracking ----
     private int _lastForwardX = -1, _lastForwardY = -1;   // driven-mode delta base
@@ -100,6 +101,14 @@ public sealed class Session : IInputSink
 
         _clipboard = new ClipboardSync(_cfg, this) { PollingEnabled = _clipboardPolling };
 
+        // Virtual screens sideband (grid port + 102): view-only streaming of
+        // this machine's monitors to key-holding peers. Separate socket on
+        // purpose — video must never share the mesh link with input traffic.
+        _screenServer = new ScreenServer(_cfg);
+        _screenServer.StatusMessage += msg => Log(msg);
+        try { _screenServer.Start(); }
+        catch (Exception ex) { Log($"screen server failed to start: {ex.Message}"); }
+
         if (installInputHooks)
             InputHooks.Install(this);
 
@@ -120,6 +129,8 @@ public sealed class Session : IInputSink
         }
         catch { }
         try { _mesh?.Dispose(); } catch { }
+        try { _screenServer?.Dispose(); } catch { }
+        _screenServer = null;
     }
 
     // ------------------------------------------------------------------
