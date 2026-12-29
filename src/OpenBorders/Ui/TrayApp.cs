@@ -29,13 +29,16 @@ public sealed class TrayApp : ApplicationContext
             Text = "OpenBorders",
             Visible = true,
         };
-        _tray.DoubleClick += (_, _) => ShowSetup();
+        _tray.DoubleClick += (_, _) => ShowMain();
 
         _menu.Items.Add(new ToolStripLabel("OpenBorders"));
         _menu.Items.Add(new ToolStripSeparator());
         _statusItem = new ToolStripLabel("…") { Font = new Font(SystemFonts.DefaultFont, FontStyle.Bold) };
         _menu.Items.Add(_statusItem);
         _menu.Items.Add(new ToolStripSeparator());
+        ToolStripMenuItem mainItem = new("Open OpenBorders");
+        mainItem.Click += (_, _) => ShowMain();
+        _menu.Items.Add(mainItem);
         _switchMenu = new ToolStripMenuItem("Switch focus to…");
         _menu.Items.Add(_switchMenu);
         _allModeItem = new ToolStripMenuItem("All-PC mode (input to every machine)") { Checked = false };
@@ -69,6 +72,48 @@ public sealed class TrayApp : ApplicationContext
         _uiTimer.Start();
 
         StartSession();
+        ShowMain(); // the hub window is the face of the app now — show it on start
+    }
+
+    // ---- main window (matrix hub) ----
+
+    private MainForm? _mainForm;
+
+    internal AppConfig Config => _cfg;
+    internal Session? Session => _session;
+
+    internal void ShowMain()
+    {
+        if (_mainForm == null || _mainForm.IsDisposed)
+        {
+            _mainForm = new MainForm(_cfg, this);
+            _mainForm.Show();
+        }
+        else
+        {
+            if (_mainForm.WindowState == FormWindowState.Minimized)
+                _mainForm.WindowState = FormWindowState.Normal;
+            _mainForm.Activate();
+        }
+    }
+
+    /// <summary>Push the reloaded config into the hub window after a restart.</summary>
+    internal void RefreshConfig() => _mainForm?.SetConfig(_cfg);
+
+    /// <summary>
+    /// The matrix editor mutated the shared config and expects persistence:
+    /// save, reload the canonical copy, restart the mesh, refresh everything.
+    /// </summary>
+    internal void NotifyConfigChanged()
+    {
+        _cfg.Save();
+        _cfg = AppConfig.Load();
+        _clipboardItem.Checked = _cfg.ShareClipboard;
+        StopSession();
+        StartSession();
+        RebuildSwitchMenu();
+        RefreshTooltip();
+        RefreshConfig();
     }
 
     private ToolStripLabel _statusItem;
@@ -102,7 +147,7 @@ public sealed class TrayApp : ApplicationContext
         _session = null; // dropped wholesale; no need to unsubscribe individually
     }
 
-    private void ShowSetup()
+    internal void ShowSetup()
     {
         if (_showingSetup) return;
         _showingSetup = true;
@@ -115,6 +160,7 @@ public sealed class TrayApp : ApplicationContext
                 StopSession();
                 _clipboardItem.Checked = _cfg.ShareClipboard;
                 StartSession();
+                RefreshConfig();
             }
         }
         finally
@@ -137,7 +183,7 @@ public sealed class TrayApp : ApplicationContext
 
     private bool _showingPair;
 
-    private void ShowPairHost()
+    internal void ShowPairHost()
     {
         if (_showingPair) return;
         _showingPair = true;
@@ -153,12 +199,13 @@ public sealed class TrayApp : ApplicationContext
                 _clipboardItem.Checked = _cfg.ShareClipboard;
                 StopSession();
                 StartSession();
+                RefreshConfig();
             }
         }
         finally { _showingPair = false; }
     }
 
-    private void ShowPairJoin()
+    internal void ShowPairJoin()
     {
         if (_showingPair) return;
         _showingPair = true;
@@ -171,12 +218,13 @@ public sealed class TrayApp : ApplicationContext
                 _clipboardItem.Checked = _cfg.ShareClipboard;
                 StopSession();
                 StartSession();
+                RefreshConfig();
             }
         }
         finally { _showingPair = false; }
     }
 
-    private void RotateKey()
+    internal void RotateKey()
     {
         DialogResult dr = MessageBox.Show(
             "Generate a new security key for the whole grid?\n\n" +
@@ -232,11 +280,12 @@ public sealed class TrayApp : ApplicationContext
         }
     }
 
-    private void ExitApp()
+    internal void ExitApp()
     {
         if (_exiting) return;
         _exiting = true;
         _uiTimer.Stop();
+        try { _mainForm?.CloseForExit(); } catch { }
         StopSession();
         _tray.Visible = false;
         _tray.Dispose();
@@ -248,6 +297,7 @@ public sealed class TrayApp : ApplicationContext
         if (disposing)
         {
             _exiting = true;
+            try { _mainForm?.Dispose(); } catch { }
             try { _uiTimer.Dispose(); } catch { }
             try { _tray.Dispose(); } catch { }
         }
