@@ -126,12 +126,25 @@ public sealed class Session : IInputSink
         {
             lock (_stateLock)
             {
+                // ALL mode is uniform (MWB semantics): every machine keeps its
+                // input local AND broadcasts copies to all peers. AllHost/AllPeer
+                // used to differ (peers were suppressed); that locked peers out
+                // entirely, so ALL mode now always reports AllHost behavior.
+                // _allHost is kept only to show WHO started the ALL-mode session.
                 if (_allMode)
-                    return _allHost == _cfg.MachineId ? FocusMode.AllHost : FocusMode.AllPeer;
+                    return FocusMode.AllHost;
                 return _controlledBy != 0 ? FocusMode.Driven : FocusMode.Owner;
             }
         }
     }
+
+    /// <summary>True while ALL mode (Ctrl×4) is active on this machine.
+    /// Public observable for the self-test and tray status.</summary>
+    public bool IsAllMode { get { lock (_stateLock) return _allMode; } }
+
+    /// <summary>Machine id that started the current ALL-mode session
+    /// (0 when ALL mode is off).</summary>
+    public uint AllHostId { get { lock (_stateLock) return _allHost; } }
 
     public void OnLocalMouseMove(int x, int y)
     {
@@ -163,7 +176,9 @@ public sealed class Session : IInputSink
         {
             if (_allMode)
             {
-                if (_allHost != _cfg.MachineId) return; // peers don't forward
+                // MWB semantics (SwitchToMultipleMode → DesMachineID = ID.ALL):
+                // in ALL mode EVERYONE's input is broadcast to EVERYONE and
+                // stays natively local. No host gating, no suppression.
                 target = MachineIds.All;
             }
             else
@@ -197,8 +212,7 @@ public sealed class Session : IInputSink
         {
             if (_allMode)
             {
-                if (_allHost != _cfg.MachineId) return;
-                target = MachineIds.All;
+                target = MachineIds.All; // ALL mode: everyone broadcasts to everyone (MWB semantics)
             }
             else
             {
@@ -273,15 +287,12 @@ public sealed class Session : IInputSink
 
     private void HandleInputMouse(Packet p)
     {
-        // Acceptance rule: in ALL mode, only the host's broadcasts are real.
-        // Otherwise any peer's input is accepted — peers are key-authenticated,
-        // and a machine only ever receives input from machines that declared it
-        // as their driver (_controlledBy), so "any peer" is exactly the right
-        // set. (Multiple simultaneous drivers = "stacked control", a feature.)
-        lock (_stateLock)
-        {
-            if (_allMode && _allHost != p.Src) return;
-        }
+        // Acceptance rule: input from any key-authenticated peer is accepted.
+        // A machine only ever receives input from machines that declared it
+        // as their driver (_controlledBy), or — in ALL mode — from anyone,
+        // because ALL mode broadcasts everyone's input to everyone (MWB
+        // semantics: DesMachineID = ID.ALL, receivers accept des == me || ALL
+        // from any peer). Multiple simultaneous drivers = "stacked control".
 
         // NOTE: Move arrives with modifier flags (Move|Relative or Move|Absolute),
         // so this CANNOT be an exact-match switch on the enum — test bits instead.
@@ -326,10 +337,7 @@ public sealed class Session : IInputSink
 
     private void HandleInputKey(Packet p)
     {
-        lock (_stateLock)
-        {
-            if (_allMode && _allHost != p.Src) return;
-        }
+        // Acceptance: any authenticated peer (see HandleInputMouse note).
         Injector.Key(p.VK, p.Scan, p.KeyFlags);
         InjectedMouse?.Invoke(MouseEvents.None, 0, p.VK); // reused as "key injected" signal for self-test
     }

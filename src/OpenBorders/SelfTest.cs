@@ -18,6 +18,9 @@ namespace OpenBorders;
 ///   4. keyboard forwarding: A sends 'A' keydown/up -> B injects it
 ///   5. clipboard sync: A sets the clipboard -> B must apply the same content
 ///   6. take-back: A reclaims focus locally -> unparked, free again
+///   7. ALL mode (Ctrl×4): everyone's input is broadcast to everyone —
+///      A's synthetic moves reach B AND B's synthetic moves reach A
+///      (regression cover for the host-only-forwarding lockout bug)
 ///
 /// Notes:
 ///  * The test moves/positions the real cursor of this machine (it is the
@@ -162,6 +165,38 @@ public static class SelfTest
                     bool ok = took && PumpUntil(() => sa.ControlledBy == 0 && !sa.IsCursorParked, 2_000);
                     Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  step6: A took focus back (controlledBy={sa.ControlledBy}, parked={sa.IsCursorParked})");
                     if (!ok) failures.Add("step6: take-back");
+                }
+
+                // ---- Step 7: ALL mode — input flows BOTH ways ----
+                // MWB semantics: in ALL mode everyone's input is broadcast to
+                // everyone and stays natively local. The old host-only gating
+                // locked ALL-mode peers out completely; this step is the
+                // regression cover (A→B and B→A must both inject).
+                if (failures.Count == 0)
+                {
+                    sa.ToggleAllModeFromUi();
+                    bool bothIn = PumpUntil(() => sa.IsAllMode && sb.IsAllMode && sa.AllHostId == 1 && sb.AllHostId == 1, 3_000);
+
+                    int toB = 0;
+                    void CountToB(MouseEvents ev, int a, int b) { if ((ev & MouseEvents.Move) != 0) toB++; }
+                    sb.InjectedMouse += CountToB;
+                    for (int i = 0; i < 3; i++) { sa.SelfTestSyntheticMove(20, 0); Pump(60); }
+                    sb.InjectedMouse -= CountToB;
+                    PumpUntil(() => toB >= 3, 2_000);
+
+                    int toA = 0;
+                    void CountToA(MouseEvents ev, int a, int b) { if ((ev & MouseEvents.Move) != 0) toA++; }
+                    sa.InjectedMouse += CountToA;
+                    for (int i = 0; i < 3; i++) { sb.SelfTestSyntheticMove(0, 20); Pump(60); }
+                    sa.InjectedMouse -= CountToA;
+                    PumpUntil(() => toA >= 3, 2_000);
+
+                    sa.ToggleAllModeFromUi(); // off
+                    bool bothOut = PumpUntil(() => !sa.IsAllMode && !sb.IsAllMode, 3_000);
+
+                    bool allOk = bothIn && toB >= 3 && toA >= 3 && bothOut;
+                    Console.WriteLine($"{(allOk ? "PASS" : "FAIL")}  step7: ALL mode broadcast both ways (A->B {toB}/3, B->A {toA}/3, joined={bothIn}, exited={bothOut})");
+                    if (!allOk) failures.Add($"step7: ALL mode (joined={bothIn}, toB={toB}, toA={toA}, exited={bothOut})");
                 }
             }
             else

@@ -115,6 +115,13 @@ OpenBorders keeps the trust model (shared passphrase = "security key") but:
   We reproduce the first three groups (F1..F4, Ctrl×4, plus Ctrl+Alt+S/Q and
   Win+L take-back). **Ctrl+Alt+Del/SAS is not reproducible without a service**
   — documented as a v2 item in MODDING.md.
+- **ALL-mode**: MWB's Ctrl×4 → `SwitchToMultipleMode` → `DesMachineID =
+  ID.ALL`: every machine's input stays native and is broadcast to everyone;
+  receivers accept `des == me || des == ALL` **from any peer** (no host
+  concept anywhere in the receive path). We first built a host-gated variant
+  that locked ALL-mode peers out (their input was suppressed *and* dropped)
+  and dropped key-UP events for the "host" (stuck keys on every peer); both
+  fixed to MWB semantics, regression-covered by self-test step 7.
 - **Fake cursor**: MWB shows/hides a fake cursor while a machine is driven;
   we park+hide the real cursor instead (simpler, same user-visible effect).
 - **Echo suppression**: MWB `RealData` bool; we use the `dwExtraInfo` "OBMK"
@@ -124,7 +131,9 @@ OpenBorders keeps the trust model (shared passphrase = "security key") but:
 
 1. **Fixed IV** — see §5.
 2. **Stuck modifiers**: held keys during handoff can stick if the driver
-   dies mid-stream; we `ReleaseAll()` on every focus change.
+   dies mid-stream; we `ReleaseAll()` on every focus change. (We hit this
+   exact bug class ourselves in v1: the ALL-mode host path forwarded key-DOWN
+   events only, stranding key-UPs on every peer — fixed, see §6.)
 3. **Two socket families** (15100/15101) with separate handshakes — more
    moving parts, more failure modes; we use one mesh.
 4. **Pointer acceleration** applies to injected relative moves on machines

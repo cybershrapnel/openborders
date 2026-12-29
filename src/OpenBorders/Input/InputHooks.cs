@@ -12,8 +12,8 @@ public enum FocusMode
 {
     Owner,    // this machine holds input focus; local input is native
     Driven,   // a peer holds focus; local input is suppressed and forwarded
-    AllHost,  // ALL-mode: this machine is the source; native + broadcast copies
-    AllPeer,  // ALL-mode: this machine is driven by broadcasts
+    AllHost,  // ALL mode: input stays local + broadcast copies to all peers
+    AllPeer,  // legacy alias: ALL mode is now uniform (Session reports AllHost)
 }
 
 /// <summary>Callbacks the hooks use to talk to the session brain.</summary>
@@ -141,14 +141,17 @@ public static class InputHooks
                 return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
 
             case FocusMode.AllHost:
-                // ALL mode: everything stays local AND a copy goes to every peer.
+            case FocusMode.AllPeer:
+                // ALL mode (uniform, MWB semantics): everything stays local
+                // AND a copy goes to every peer. No suppression on any machine.
+                // (AllPeer is kept as a defensive alias — Session.FocusMode now
+                // reports AllHost for everyone while ALL mode is on.)
                 if (wm == 0x200)
                     _sink.OnLocalMouseMove(info.pt.x, info.pt.y); // no-op edge-wise in ALL mode
                 _sink.OnMouseEventForward(WmToMouseEvents(wm), data, info.pt.x, info.pt.y);
                 return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
 
             case FocusMode.Driven:
-            case FocusMode.AllPeer:
                 // Suppress locally; forward everything (moves included — the
                 // parked cursor in the desktop center keeps deltas real).
                 _sink.OnMouseEventForward(WmToMouseEvents(wm), data, info.pt.x, info.pt.y);
@@ -213,12 +216,14 @@ public static class InputHooks
                 return Native.CallNextHookEx(_keyHook, nCode, wParam, lParam);
 
             case FocusMode.AllHost:
-                if (isDown)
-                    _sink.OnKeyEventForward(vk, (ushort)info.scanCode, flags);
+            case FocusMode.AllPeer:
+                // ALL mode: forward BOTH down and up events. (Up events used to
+                // be dropped for the host — stuck keys on every peer, the exact
+                // bug class the original MWB suffers from; see RE-FINDINGS §7.)
+                _sink.OnKeyEventForward(vk, (ushort)info.scanCode, flags);
                 return Native.CallNextHookEx(_keyHook, nCode, wParam, lParam);
 
             case FocusMode.Driven:
-            case FocusMode.AllPeer:
                 if (isDown || isUp)
                     _sink.OnKeyEventForward(vk, (ushort)info.scanCode, flags);
                 return (IntPtr)1; // suppress locally

@@ -98,7 +98,7 @@ Values are wire-stable: **never renumber; append new ones at the end.**
 | 6 | `FocusAck` | giver→taker | OwnerId, PData=ok(1)/refused(0) |
 | 7 | `OwnerTook` | broadcast | OwnerId |
 | 8 | `Yield` | old owner→new | — (park your cursor) |
-| 9 | `OwnerAll` | broadcast | PData=1 on/0 off, OwnerId=host |
+| 9 | `OwnerAll` | broadcast | PData=1 on/0 off, OwnerId=initiator |
 | 10 | `Heartbeat` | unicast, 2 s | UptimeMs, StateFlags |
 | 11 | `ClipboardAnnounce` | broadcast | CbFormat, CbSize, CbHash |
 | 12 | `ClipboardRequest` | receiver→holder | CbFormat, CbSize, CbHash |
@@ -126,9 +126,11 @@ Absolute=0x8000  Relative=0x10000
 `switch` silently drops every combined move (this was a real bug, caught by
 self-test step 3).
 
-- **Relative move** (driven mode): PA=dx, PB=dy in pixels; receiver injects
-  `SendInput(MOUSEEVENTF_MOVE)` deltas.
-- **Absolute move** (handoff landing, ALL-mode): PA/PB normalized 0..65535
+- **Relative move** (driven mode AND ALL mode): PA=dx, PB=dy in pixels;
+  receiver injects `SendInput(MOUSEEVENTF_MOVE)` deltas. ALL mode broadcasts
+  the same relative deltas to everyone — every machine's input stays native
+  and every peer injects it (MWB `DesMachineID = ID.ALL` semantics).
+- **Absolute move** (handoff landing only): PA/PB normalized 0..65535
   against the *virtual desktop*; receiver maps to its own screen.
 - Buttons/wheel/X: PA/PB unused; `PData` = wheel delta (signed 16-bit) or
   x-button number.

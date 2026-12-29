@@ -80,10 +80,12 @@ input hooks off, real message pump) and verifies the whole stack:
 | 4 | Keyboard: a key event is forwarded and injected by B |
 | 5 | Clipboard: A announces content, B requests, receives chunks, applies it |
 | 6 | Take-back: A reclaims focus, B yields, state resets |
+| 7 | ALL mode (Ctrl×4): input broadcasts BOTH ways (A→B and B→A inject) |
 
-**Run it after every change.** It caught three real bugs during development
+**Run it after every change.** It caught five real bugs during development
 (enum exact-match dispatch, clipboard echo-guard `&&`/`||`, sync-context
-dependency). See `docs/MODDING.md` for how to extend it.
+dependency, ALL-mode peer lockout, stuck key-UP events in ALL mode). See
+`docs/MODDING.md` for how to extend it.
 
 ## Repository layout
 

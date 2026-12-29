@@ -83,8 +83,16 @@ Focus modes (`InputHooks.FocusMode`):
 |---|---|---|
 | `Owner` | nobody drives me | pass input through; watch cursor for edge handoff; hotkeys local |
 | `Driven` | `_controlledBy = X` | suppress all local input; forward every event to X |
-| `AllHost` | ALL-mode on, I'm the host | pass through + broadcast my input to all peers |
-| `AllPeer` | ALL-mode on, I'm not host | suppress + forward (my input goes to the host who rebroadcasts) |
+| `AllHost` | ALL-mode on (any machine) | pass input through natively AND broadcast copies to all peers |
+| `AllPeer` | (legacy) | Session now reports `AllHost` for everyone in ALL mode; hooks keep AllPeer as a defensive alias |
+
+ALL mode has **no host and no suppression** — that's MWB's semantics
+(`SwitchToMultipleMode` → `DesMachineID = ID.ALL`): every machine's input
+works locally and is broadcast to everyone; receivers accept it from any
+peer. An earlier host-gated variant silently locked ALL-mode peers out
+(their input was suppressed and dropped) and dropped key-UP events on the
+"host" (stuck keys on peers) — both fixed, regression-covered by self-test
+step 7. `_allHost` is tracked only to display who started the session.
 
 ### Handoff flows
 
@@ -121,12 +129,14 @@ B forwards the FocusGrant toward C and parks; C lands the cursor. Implemented
 via "relay parking" in `Session` (the middle machine briefly becomes both
 driver and relay). MWB calls this the `nextMachine` chain — same idea.
 
-**ALL-mode** (Ctrl×4): `OwnerAll(PData=1)` broadcast; every machine's hooks
-switch to AllHost/AllPeer; input becomes normalized-absolute broadcasts so
-all cursors land proportionally. Ctrl×4 again (or `OwnerAll(PData=0)`) exits.
-Input acceptance rule: in ALL-mode only the host forwards; otherwise **any
-key-authenticated peer** may drive me (multiple simultaneous drivers =
-"stacked control", last-writer-wins per event).
+**ALL-mode** (Ctrl×4): `OwnerAll(PData=1)` broadcast; every machine keeps
+its own input working natively AND broadcasts relative deltas to all peers
+(MWB's `DesMachineID = ID.ALL` semantics — no host, no suppression; the
+initiator id is only shown in status). Ctrl×4 again (or `OwnerAll(PData=0)`)
+exits. Input acceptance: **any key-authenticated peer's input is accepted**
+(in ALL mode that's everyone's; outside it, a machine receives input only
+from its declared driver — multiple simultaneous drivers = "stacked
+control", last-writer-wins per event).
 
 ### Echo suppression
 
