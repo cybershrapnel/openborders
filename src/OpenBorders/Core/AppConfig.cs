@@ -48,6 +48,13 @@ public sealed class AppConfig
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 
+    /// <summary>When set, Save() writes HERE instead of the real
+    /// %APPDATA%\OpenBorders\config.json. Only the self-test uses this — test
+    /// configs must never clobber the user's real grid config (a pairing
+    /// self-test once did exactly that). Not serialized.</summary>
+    [JsonIgnore]
+    public string? SavePathOverride { get; set; }
+
     public static string ConfigPath
     {
         get
@@ -82,9 +89,17 @@ public sealed class AppConfig
 
     public void Save()
     {
-        string? dir = Path.GetDirectoryName(ConfigPath);
+        string path = SavePathOverride ?? ConfigPath;
+        string? dir = Path.GetDirectoryName(path);
         Directory.CreateDirectory(dir!);
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, JsonOptions));
+        try
+        {
+            // Cheap insurance: keep the previous content as .bak so a bad
+            // write is always recoverable.
+            if (File.Exists(path)) File.Copy(path, path + ".bak", overwrite: true);
+        }
+        catch { /* backup is best-effort */ }
+        File.WriteAllText(path, JsonSerializer.Serialize(this, JsonOptions));
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new()

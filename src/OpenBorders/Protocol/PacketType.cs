@@ -30,6 +30,13 @@ public enum PacketType : ushort
     ClipboardEnd = 14,      // clipboard transfer complete (ok/fail)
     Bye = 15,               // graceful shutdown
     Error = 16,             // error notice (bad key, protocol version, etc.)
+    Topology = 17,          // v2: monitor layout. Blob = u32 count + 20 bytes per
+                            //   monitor (x,y,w,h i32 + isPrimary u32), virtual-
+                            //   desktop pixels, in EnumDisplayMonitors order.
+    KeyRotation = 18,       // v2: new grid-wide security key (u32 len + UTF-8
+                            //   key). Receiver saves it, acks, restarts its mesh.
+    KeyAck = 19,            // v2: "I have the new key" (rotator logs coverage;
+                            //   peers that never ack must re-pair).
 }
 
 public static class MachineIds

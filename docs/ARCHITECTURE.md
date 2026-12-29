@@ -51,20 +51,24 @@ class header.
 
 | Component | File | Responsibility |
 |---|---|---|
-| `Program` | `Program.cs` | entry; `--selftest`; single-instance mutex per port; first-run → wizard; else tray |
-| `TrayApp` | `Ui/TrayApp.cs` | notify icon, menu (status, switch-to, All-mode, clipboard toggle, setup, exit); 1 s UI refresh; rebuilds Session on config save |
+| `Program` | `Program.cs` | entry; `--selftest`; single-instance mutex per port; first-run → wizard; else tray; best-effort firewall rules (TCP grid port + UDP 15201) at startup |
+| `TrayApp` | `Ui/TrayApp.cs` | notify icon, menu (status, switch-to, All-mode, clipboard toggle, **Pair new PC / Join a PC / Rotate key**, setup, exit); 1 s UI refresh; rebuilds Session on config save |
 | `SetupForm` | `Ui/SetupForm.cs` | wizard: this machine (name/id/port/key/clipboard) + 4 side slots; validates via `AppConfig.Validate()` |
-| `AppConfig` | `Core/AppConfig.cs` | JSON config at `%APPDATA%\OpenBorders\config.json`; key generator; validation |
-| `Session` | `Core/Session.cs` | **the brain**: focus state machine, packet dispatch, edge handoff, hotkey actions, chaining |
-| `Mesh` | `Net/Mesh.cs` | listener + per-neighbor links, dial/retry backoff, heartbeats, dead-peer detection, routing (unicast + `All`) |
+| `PairHostForm` | `Ui/PairHostForm.cs` | v2: opens the time-boxed pairing window (optional key rotation first), live joiner list |
+| `PairJoinForm` | `Ui/PairJoinForm.cs` | v2: scan for pairing windows on the LAN, join one (installs key + neighbor slot) |
+| `AppConfig` | `Core/AppConfig.cs` | JSON config at `%APPDATA%\OpenBorders\config.json`; key generator; validation; `.bak` kept on every save; `SavePathOverride` (self-test only — never write test configs to the real path) |
+| `Session` | `Core/Session.cs` | **the brain**: focus state machine, packet dispatch, edge handoff, hotkey actions, chaining; v2: monitor topology publish/receive, monitor-aware landing, key rotation |
+| `PairingManager` | `Core/PairingManager.cs` | v2: LAN pairing (UDP 15201) — host window, discovery, ECDH/HKDF/AES-GCM key wrap, slot assignment |
+| `Mesh` | `Net/Mesh.cs` | listener + per-neighbor links, dial/retry backoff, heartbeats, dead-peer detection, routing (unicast + `All`); listener sets `ExclusiveAddressUse=false` so it can rebind during key-rotation mesh restarts |
 | `PeerLink` | `Net/PeerLink.cs` | one TCP peer: framing, Hello/HelloAck key proof, encrypt/decrypt, background receive loop |
 | `CryptoSession` | `Protocol/CryptoSession.cs` | PBKDF2 key, AES-256-GCM per-packet nonce (prefix‖counter), header-as-AAD |
-| `Packet` | `Protocol/Packet.cs` | 24 B header (de)serialization, per-type payload fields, MouseEvents flags |
+| `Packet` | `Protocol/Packet.cs` | 24 B header (de)serialization, per-type payload fields, MouseEvents flags; v2 types 17–19 |
+| `MonitorTopology` | `Input/MonitorTopology.cs` | v2: enumerate local monitors (DPI-unvirtualized), wire encode/decode, per-monitor normalize/denormalize, landing-monitor picker |
 | `ClipboardSync` | `Core/ClipboardSync.cs` | announce→request→chunk→end; SHA-256 echo guards; STA poll thread |
 | `InputHooks` | `Input/InputHooks.cs` | LL mouse+keyboard hooks; focus-mode gating; edge detection; hotkey table |
 | `Injector` | `Input/Injector.cs` | byte-built SendInput buffers (x64 layout!); "OBMK" echo marker |
 | `Native` | `Input/Native.cs` | P/Invoke surface + struct layouts |
-| `SelfTest` | `SelfTest.cs` | two-session end-to-end test (see README table) |
+| `SelfTest` | `SelfTest.cs` | two-session end-to-end test + v2 steps 8–10 (see README table). **All test configs use `SavePathOverride` → temp dir** |
 
 ## 3. Focus state machine (Session)
 
@@ -101,10 +105,12 @@ step 7. `_allHost` is tracked only to display who started the session.
 ```
 A (owner)                        B (neighbor on that side)
    │ cursor crosses edge            │
-   │ FocusGrant(to=B, landX, landY) │   PA/PB = landing ratios (0..1000)
+   │ FocusGrant(to=B, landX, landY,│   PA/PB = landing ratios (0..1000)
+   │          landMonitor)          │   PData = B's monitor index (v2, -1 = legacy)
    │ ─────────────────────────────▶ │
    │                                │ park-check, then:
    │                                │  inject absolute move to landing spot
+   │                                │  (v2: inside the targeted monitor)
    │                                │  FocusAck(ok) ─────────────▶ A
    │ FocusAck received:             │
    │  A: _controlledBy = B          │
@@ -114,6 +120,14 @@ A (owner)                        B (neighbor on that side)
 ```
 
 If B refuses (`FocusAck(ok=false)` / `Busy`), A stays owner.
+
+**v2 monitor-aware landing:** each side publishes its monitor layout
+(`Topology` packet, PROTOCOL.md §8) on link-up. When A grants focus to B, A
+computes the landing from **B's** published topology: which of B's monitors
+is adjacent on that side, the cursor position normalized within the monitor
+A's cursor is leaving, and the target monitor index in `FocusGrant` PData.
+B lands inside that monitor — no more "one big screen" math that drops the
+cursor (and stray clicks) on the wrong monitor when layouts differ.
 
 **Hotkey handoff** — `Ctrl+Alt+F1..F4` (slots in Side order Left/Right/Up/Down)
 or tray "Switch to": same FocusGrant flow, addressed to a specific neighbor
@@ -198,7 +212,10 @@ they fail loudly (cursor doesn't move / no key) rather than corrupting.
 
 - Config: `%APPDATA%\OpenBorders\config.json` (JSON, indented; enum strings).
   The whole grid setup is one file — copy it to seed another machine, then
-  change only `MachineId`/`MachineName`.
+  change only `MachineId`/`MachineName`. (v2: you rarely need to — LAN
+  pairing distributes the key and slots automatically; §9 of PROTOCOL.md.)
+- Every save keeps the previous content as `config.json.bak` (cheap
+  insurance; a self-test once clobbered the real config before this existed).
 - Log: `%APPDATA%\OpenBorders\openborders.log` (append-only; timestamps UTC;
   logging must never throw — every call site is try/catch-wrapped).
 - Single instance: mutex `OpenBorders-Grid-{port}` (per port so the

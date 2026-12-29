@@ -20,7 +20,11 @@ namespace OpenBorders.Protocol;
 public sealed class Packet
 {
     public const int HeaderSize = 24;
-    public const ushort ProtocolVersion = 1;
+    /// <summary>Wire protocol version. v2 adds Topology/KeyRotation/KeyAck,
+    /// the FocusGrant monitor index, and LAN pairing (out-of-band UDP).
+    /// v1 peers are rejected with VersionMismatch — upgrade the whole grid
+    /// at once (see docs/PROTOCOL.md §Versioning).</summary>
+    public const ushort ProtocolVersion = 2;
     public const int MaxPayloadSize = 4 * 1024 * 1024; // 4 MiB cap on any packet
 
     public PacketType Type;
@@ -53,6 +57,8 @@ public sealed class Packet
     public ulong Nonce;          // Hello/HelloAck (key-proof nonce)
     public string Name = "";     // Hello/HelloAck: machine name (max 31 chars)
     public uint ErrorCode;       // Error
+    public byte[]? TopoBlob;     // Topology: encoded monitor layout (see MonitorTopology)
+    public byte[]? KeyBytes;     // KeyRotation: UTF-8 security key
 
     public static Packet Create(PacketType type, uint src, uint des) => new()
     {
@@ -104,9 +110,13 @@ public sealed class Packet
             }
             case PacketType.FocusGrant:
             {
-                byte[] b = new byte[8];
+                // v2: 12 bytes — PA/PB landing ratios + PData monitor index
+                // (index into the RECEIVER's published topology; -1 = legacy
+                // virtual-desktop mapping).
+                byte[] b = new byte[12];
                 BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(0), PA);
                 BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(4), PB);
+                BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(8), PData);
                 return b;
             }
             case PacketType.FocusAck:
@@ -184,8 +194,18 @@ public sealed class Packet
                 BinaryPrimitives.WriteUInt32LittleEndian(b, ErrorCode);
                 return b;
             }
+            case PacketType.Topology:
+                return TopoBlob ?? Array.Empty<byte>();
+            case PacketType.KeyRotation:
+            {
+                byte[] key = KeyBytes ?? Array.Empty<byte>();
+                byte[] b = new byte[4 + key.Length];
+                BinaryPrimitives.WriteUInt32LittleEndian(b, (uint)key.Length);
+                key.CopyTo(b, 4);
+                return b;
+            }
             default:
-                return Array.Empty<byte>(); // Bye and unknown: no payload
+                return Array.Empty<byte>(); // Bye, KeyAck and unknown: no payload
         }
     }
 
@@ -220,6 +240,8 @@ public sealed class Packet
             case PacketType.FocusGrant when payload.Length >= 8:
                 p.PA = BinaryPrimitives.ReadInt32LittleEndian(payload[..4]);
                 p.PB = BinaryPrimitives.ReadInt32LittleEndian(payload[4..8]);
+                if (payload.Length >= 12)
+                    p.PData = BinaryPrimitives.ReadInt32LittleEndian(payload[8..12]);
                 break;
             case PacketType.FocusAck when payload.Length >= 8:
                 p.OwnerId = BinaryPrimitives.ReadUInt32LittleEndian(payload[..4]);
@@ -266,6 +288,16 @@ public sealed class Packet
             case PacketType.Error when payload.Length >= 4:
                 p.ErrorCode = BinaryPrimitives.ReadUInt32LittleEndian(payload[..4]);
                 break;
+            case PacketType.Topology when payload.Length >= 4:
+                p.TopoBlob = payload.ToArray();
+                break;
+            case PacketType.KeyRotation when payload.Length >= 4:
+            {
+                uint len = BinaryPrimitives.ReadUInt32LittleEndian(payload[..4]);
+                if (len > 0 && payload.Length >= 4 + len)
+                    p.KeyBytes = payload.Slice(4, (int)len).ToArray();
+                break;
+            }
         }
         return p;
     }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using OpenBorders.Core;
 using OpenBorders.Ui;
 
@@ -52,7 +53,58 @@ internal static class Program
         }
 
         using TrayApp app = new(cfg);
+
+        // Best-effort firewall rules so peers can reach the listener (TCP)
+        // and the pairing window (UDP). Needs admin to succeed; silently
+        // skipped otherwise — README documents the manual one-liner.
+        TryOpenFirewallPorts(cfg.Port);
+
         Application.Run(app);
         return 0;
+    }
+
+    private static void TryOpenFirewallPorts(int port)
+    {
+        try
+        {
+            EnsureFirewallRule($"OpenBorders input (TCP {port})",
+                $"dir=in action=allow protocol=TCP localport={port}");
+            EnsureFirewallRule("OpenBorders pairing (UDP 15201)",
+                "dir=in action=allow protocol=UDP localport=15201");
+        }
+        catch { /* best effort — never block startup */ }
+    }
+
+    private static void EnsureFirewallRule(string name, string addArgs)
+    {
+        try
+        {
+            // Only add when missing (netsh would otherwise accumulate duplicates).
+            using Process? check = Process.Start(new ProcessStartInfo("netsh",
+                $"advfirewall firewall show rule name=\"{name}\"")
+            {
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+            string output = string.Empty;
+            if (check != null)
+            {
+                try { output = check.StandardOutput.ReadToEnd(); }
+                catch { /* pipe race — treat as "rule not found" is wrong, so just skip adding */ output = "OK"; }
+            }
+            check?.WaitForExit(3000);
+            if (output.Contains("No rules match"))
+            {
+                using Process? add = Process.Start(new ProcessStartInfo("netsh",
+                    $"advfirewall firewall add rule name=\"{name}\" {addArgs}")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                });
+                add?.WaitForExit(3000); // fails silently without admin — fine
+            }
+        }
+        catch { /* best effort */ }
     }
 }

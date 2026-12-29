@@ -46,6 +46,16 @@ public sealed class TrayApp : ApplicationContext
         _clipboardItem.Click += (_, _) => ToggleClipboard();
         _menu.Items.Add(_clipboardItem);
         _menu.Items.Add(new ToolStripSeparator());
+        ToolStripMenuItem pairItem = new("Pair new PC… (temporary join window)");
+        pairItem.Click += (_, _) => ShowPairHost();
+        _menu.Items.Add(pairItem);
+        ToolStripMenuItem joinItem = new("Join a PC on this network…");
+        joinItem.Click += (_, _) => ShowPairJoin();
+        _menu.Items.Add(joinItem);
+        ToolStripMenuItem rotateItem = new("Rotate security key…");
+        rotateItem.Click += (_, _) => RotateKey();
+        _menu.Items.Add(rotateItem);
+        _menu.Items.Add(new ToolStripSeparator());
         ToolStripMenuItem setup = new("Setup…");
         setup.Click += (_, _) => ShowSetup();
         _menu.Items.Add(setup);
@@ -122,6 +132,67 @@ public sealed class TrayApp : ApplicationContext
         // Clipboard sync start/stop is cheap; restart the session to apply cleanly.
         StopSession();
         StartSession();
+    }
+
+    // ---- v2 pairing / key rotation ----
+
+    private bool _showingPair;
+
+    private void ShowPairHost()
+    {
+        if (_showingPair) return;
+        _showingPair = true;
+        try
+        {
+            using PairHostForm form = new(_cfg, _session);
+            form.ShowDialog();
+            if (form.JoinedCount > 0)
+            {
+                // New neighbor entries (and possibly a new key) were written
+                // — rebuild the session so the mesh dials the new machine.
+                _cfg = AppConfig.Load();
+                _clipboardItem.Checked = _cfg.ShareClipboard;
+                StopSession();
+                StartSession();
+            }
+        }
+        finally { _showingPair = false; }
+    }
+
+    private void ShowPairJoin()
+    {
+        if (_showingPair) return;
+        _showingPair = true;
+        try
+        {
+            using PairJoinForm form = new(_cfg);
+            if (form.ShowDialog() == DialogResult.OK)
+            {
+                _cfg = AppConfig.Load(); // JoinAt wrote key/id/neighbor; save happened in the form
+                _clipboardItem.Checked = _cfg.ShareClipboard;
+                StopSession();
+                StartSession();
+            }
+        }
+        finally { _showingPair = false; }
+    }
+
+    private void RotateKey()
+    {
+        DialogResult dr = MessageBox.Show(
+            "Generate a new security key for the whole grid?\n\n" +
+            "Every PC that is currently connected switches automatically " +
+            "(a few seconds of reconnect). PCs that are OFFLINE keep the old " +
+            "key and will need to re-join via “Pair new PC…” afterwards.",
+            "Rotate security key", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (dr != DialogResult.Yes) return;
+        if (_session == null)
+        {
+            _cfg.Key = AppConfig.GenerateKey();
+            _cfg.Save();
+            return;
+        }
+        _session.RotateKeyFromUi();
     }
 
     private void RebuildSwitchMenu()

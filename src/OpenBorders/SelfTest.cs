@@ -21,6 +21,16 @@ namespace OpenBorders;
 ///   7. ALL mode (Ctrl×4): everyone's input is broadcast to everyone —
 ///      A's synthetic moves reach B AND B's synthetic moves reach A
 ///      (regression cover for the host-only-forwarding lockout bug)
+///   8. v2 topology: monitor layout wire round-trip, landing-monitor math
+///      for side-by-side and stacked layouts, normalize/denormalize, and
+///      garbage rejection (runs BEFORE the mesh — no cursor involved)
+///   9. v2 pairing crypto: ECDH agreement, HKDF wrap-key symmetry,
+///      AES-GCM round-trip, wrong-nonce/wrong-pairId/tamper rejection,
+///      and the full JoinGrant JSON payload path
+///  10. v2 LAN pairing E2E on loopback: open a real pairing window, join it
+///      (key installed, id + side assigned), re-join a second machine (next
+///      free id/side), and verify a WRONG pairId is denied with the joiner's
+///      config untouched
 ///
 /// Notes:
 ///  * The test moves/positions the real cursor of this machine (it is the
@@ -50,6 +60,269 @@ public static class SelfTest
         List<string> failures = new();
         try
         {
+            // ---- Step 8: v2 monitor topology (pure logic, no sessions) ----
+            {
+                List<string> step8 = new();
+                // Synthetic peer layout: two monitors side by side, second is primary.
+                List<MonitorRect> peer = new()
+                {
+                    new MonitorRect(0, 0, 1920, 1080, false),
+                    new MonitorRect(1920, 0, 2560, 1440, true),
+                };
+                List<MonitorRect> back = MonitorTopology.Decode(MonitorTopology.Encode(peer));
+                if (back.Count != 2 || !back[0].Equals(peer[0]) || !back[1].Equals(peer[1]))
+                    step8.Add("wire round-trip changed the layout");
+
+                // Exiting RIGHT lands on the peer's leftmost monitor...
+                if (MonitorTopology.PickLandingIndex(peer, NeighborSide.Right, peer[1]) != 0)
+                    step8.Add("Right handoff did not pick the leftmost peer monitor");
+                // ...exiting LEFT lands on the rightmost.
+                if (MonitorTopology.PickLandingIndex(peer, NeighborSide.Left, peer[0]) != 1)
+                    step8.Add("Left handoff did not pick the rightmost peer monitor");
+                // Up/DOWN use horizontal overlap: cursor in monitor 0's band -> 0,
+                // cursor inside monitor 1's band -> 1.
+                if (MonitorTopology.PickLandingIndex(peer, NeighborSide.Down, new MonitorRect(100, 100, 500, 400, false)) != 0)
+                    step8.Add("Down handoff from band 0 did not pick monitor 0");
+                if (MonitorTopology.PickLandingIndex(peer, NeighborSide.Up, new MonitorRect(2000, 100, 1000, 500, false)) != 1)
+                    step8.Add("Up handoff from band 1 did not pick monitor 1");
+
+                if (MonitorTopology.At(peer, 2000, 100) is not MonitorRect hit || hit.Left != 1920)
+                    step8.Add("At() found the wrong monitor");
+                if (MonitorTopology.At(peer, 5000, 5000) != null)
+                    step8.Add("At() returned a monitor for an off-layout point");
+
+                var (nx, ny) = MonitorTopology.NormalizeWithin(peer[0], 960, 540);
+                var (px, py) = MonitorTopology.DenormalizeWithin(peer[0], nx, ny);
+                if (Math.Abs(px - 960) > 1 || Math.Abs(py - 540) > 1)
+                    step8.Add($"normalize/denormalize round-trip drifted: ({px},{py}) vs (960,540)");
+
+                // Garbage rejection: truncated blob, zero count, negative size.
+                if (MonitorTopology.Decode(new byte[] { 2, 0, 0, 0, 1, 2 }).Count != 0)
+                    step8.Add("Decode accepted a truncated blob");
+                if (MonitorTopology.Decode(new byte[] { 0, 0, 0, 0 }).Count != 0)
+                    step8.Add("Decode accepted count=0");
+                byte[] neg = MonitorTopology.Encode(new List<MonitorRect> { new(0, 0, -5, 10, false) });
+                if (MonitorTopology.Decode(neg).Count != 0)
+                    step8.Add("Decode accepted a negative-width monitor");
+
+                // This machine's real layout must enumerate and round-trip too.
+                List<MonitorRect> local = MonitorTopology.GetLocalMonitors();
+                if (local.Count == 0) step8.Add("GetLocalMonitors returned nothing");
+                else if (!MonitorTopology.Decode(MonitorTopology.Encode(local)).SequenceEqual(local))
+                    step8.Add("local layout did not survive the wire round-trip");
+
+                Console.WriteLine((step8.Count == 0 ? "PASS" : "FAIL") + "  step8: monitor topology (wire RT, landing math, mapping, garbage rejection)");
+                failures.AddRange(step8.Select(s => "step8: " + s));
+            }
+
+            // ---- Step 9: v2 pairing crypto (pure logic, no sockets) ----
+            {
+                List<string> step9 = new();
+                const string pairId = "a1b2c3d4e5f60718";
+                string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+
+                using System.Security.Cryptography.ECDiffieHellman hostEx = PairingCrypto.NewEphemeral();
+                using System.Security.Cryptography.ECDiffieHellman joinEx = PairingCrypto.NewEphemeral();
+                byte[] hostPub = PairingCrypto.ExportPublic(hostEx);
+                byte[] joinPub = PairingCrypto.ExportPublic(joinEx);
+
+                // Public-key export/import round-trip.
+                using System.Security.Cryptography.ECDiffieHellman reimported = PairingCrypto.ImportPublic(hostPub);
+                if (!PairingCrypto.ExportPublic(reimported).SequenceEqual(hostPub))
+                    step9.Add("public key export/import round-trip mismatch");
+
+                // Both sides derive the SAME wrap key (ECDH + HKDF symmetry).
+                byte[] wrapHost = PairingCrypto.DeriveWrapKey(hostEx, joinPub, pairId);
+                byte[] wrapJoin = PairingCrypto.DeriveWrapKey(joinEx, hostPub, pairId);
+                if (!wrapHost.SequenceEqual(wrapJoin))
+                    step9.Add("wrap keys disagree between host and joiner");
+                if (wrapHost.Length != 32)
+                    step9.Add($"wrap key is {wrapHost.Length} bytes, expected 32");
+
+                // The full wire payload path: JoinGrant JSON -> AES-GCM wrap
+                // (AAD = pairId|nonce) -> unwrap -> JSON -> fields intact.
+                var wireOpts = new System.Text.Json.JsonSerializerOptions
+                {
+                    PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+                    DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+                };
+                JoinGrant grant = new()
+                {
+                    Key = "rotated-selftest-key-99887766",
+                    HostId = 1,
+                    HostName = "SELFTEST-HOST",
+                    Port = 15200,
+                    AssignedId = 7,
+                    Rotated = true,
+                };
+                byte[] wrapped = PairingCrypto.Wrap(wrapHost, PairingCrypto.AadFor(pairId, nonce),
+                    System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(grant, wireOpts)));
+                byte[]? plain = PairingCrypto.Unwrap(wrapJoin, PairingCrypto.AadFor(pairId, nonce), wrapped);
+                if (plain == null) step9.Add("grant failed to unwrap with the joiner's key");
+                else
+                {
+                    JoinGrant? got = System.Text.Json.JsonSerializer.Deserialize<JoinGrant>(plain, wireOpts);
+                    if (got == null || got.Key != grant.Key || got.AssignedId != 7 || got.HostId != 1 ||
+                        got.HostName != "SELFTEST-HOST" || got.Port != 15200 || !got.Rotated)
+                        step9.Add("grant payload changed through the wrap/unwrap path");
+                }
+
+                // Replay/tamper/pairId-mismatch rejection.
+                if (PairingCrypto.Unwrap(wrapJoin, PairingCrypto.AadFor(pairId, "deadbeef"), wrapped) != null)
+                    step9.Add("unwrap succeeded with the WRONG nonce (replay not blocked)");
+                byte[] wrongPairWrap = PairingCrypto.DeriveWrapKey(hostEx, joinPub, "ffffffffffffffff");
+                if (PairingCrypto.Unwrap(wrongPairWrap, PairingCrypto.AadFor(pairId, nonce), wrapped) != null)
+                    step9.Add("unwrap succeeded with the WRONG pairId");
+                byte[] tampered = (byte[])wrapped.Clone();
+                tampered[tampered.Length - 1] ^= 0xFF;
+                if (PairingCrypto.Unwrap(wrapJoin, PairingCrypto.AadFor(pairId, nonce), tampered) != null)
+                    step9.Add("unwrap succeeded on TAMPERED ciphertext");
+                if (PairingCrypto.Unwrap(wrapJoin, PairingCrypto.AadFor(pairId, nonce), new byte[8]) != null)
+                    step9.Add("unwrap succeeded on a truncated blob");
+
+                Console.WriteLine((step9.Count == 0 ? "PASS" : "FAIL") + "  step9: pairing crypto (ECDH symmetry, grant RT, nonce/pairId/tamper rejection)");
+                failures.AddRange(step9.Select(s => "step9: " + s));
+            }
+
+            // ---- Step 10: v2 LAN pairing end-to-end on loopback (no UI) ----
+            {
+                List<string> step10 = new();
+                AppConfig hostCfg = new()
+                {
+                    MachineId = 1, MachineName = "SELFTEST-PAIRHOST", Port = 15200,
+                    Key = "***", FirstRun = false,
+                    SavePathOverride = TestConfigPath("pairhost"),
+                };
+                string newKey = "rotated-grid-key-e2e-1234567890";
+
+                using PairingManager host = new(hostCfg);
+                try
+                {
+                    host.StartHost(newKey, rotatesKey: true, windowSeconds: 20, log: _ => { });
+
+                    PairOffer direct = new()
+                    {
+                        PairId = host.PairId,
+                        Name = "SELFTEST-PAIRHOST",
+                        HostId = 1,
+                        Port = 15200,
+                        ProtocolVer = Packet.ProtocolVersion,
+                        Endpoint = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, PairingManager.UdpPort),
+                    };
+
+                    // 10a: fresh joiner — key installed, first free id + side.
+                    AppConfig joinCfg = new() { MachineId = 99, MachineName = "SELFTEST-JOINER", Port = 15300, Key = "", FirstRun = true, SavePathOverride = TestConfigPath("joiner") };
+                    (bool ok, string message, JoinGrant? grant) res =
+                        PairingManager.JoinAt(direct.Endpoint, direct, joinCfg, "SELFTEST-JOINER", 15300);
+                    if (!res.ok) step10.Add("join failed: " + res.message);
+                    else
+                    {
+                        if (joinCfg.Key != newKey) step10.Add($"key not installed (got '{joinCfg.Key}')");
+                        if (joinCfg.MachineId != 2) step10.Add($"joiner assigned id {joinCfg.MachineId}, expected 2 (first free)");
+                        if (joinCfg.Neighbors.Count != 1) step10.Add($"joiner has {joinCfg.Neighbors.Count} neighbors, expected 1");
+                        else
+                        {
+                            NeighborConfig n = joinCfg.Neighbors[0];
+                            if (n.MachineId != 1 || n.Host != "127.0.0.1" || n.Port != 15200 || n.Side != NeighborSide.Left)
+                                step10.Add($"neighbor entry wrong: id={n.MachineId} host={n.Host}:{n.Port} side={n.Side}");
+                        }
+                        if (res.grant == null || !res.grant.Rotated || res.grant.HostName != "SELFTEST-PAIRHOST")
+                            step10.Add("grant payload incomplete/wrong");
+                    }
+
+                    // 10b: re-pair from the SAME endpoint (the key-rotation
+                    // scenario): the host must update that machine in place —
+                    // same id, same side, name refreshed — not mint a new slot.
+                    // (On loopback both joiners share 127.0.0.1, so a genuinely
+                    // new second machine can't be distinguished from a re-pair;
+                    // 10e covers fresh-slot assignment against a seeded host.)
+                    AppConfig join2 = new() { MachineId = 98, MachineName = "SELFTEST-JOINER2", Port = 15301, Key = "", FirstRun = true, SavePathOverride = TestConfigPath("joiner2") };
+                    var res2 = PairingManager.JoinAt(direct.Endpoint, direct, join2, "SELFTEST-JOINER2", 15301);
+                    if (!res2.ok) step10.Add("re-pair join failed: " + res2.message);
+                    else if (join2.MachineId != 2 || join2.Neighbors.Count != 1
+                        || join2.Neighbors[0].MachineId != 1 || join2.Neighbors[0].Name != "SELFTEST-PAIRHOST"
+                        || join2.Key != newKey)
+                        step10.Add($"re-pair did not update in place: id={join2.MachineId} neighbors={join2.Neighbors.Count} keyOk={join2.Key == newKey}");
+                    // The HOST's record must show the refreshed name on the SAME slot.
+                    NeighborConfig? hostSlot = hostCfg.Neighbors.FirstOrDefault(n => n.MachineId == 2);
+                    if (hostCfg.Neighbors.Count != 1 || hostSlot == null || hostSlot.Name != "SELFTEST-JOINER2" || hostSlot.Side != NeighborSide.Left)
+                        step10.Add($"host slot not refreshed in place: count={hostCfg.Neighbors.Count} name={(hostSlot?.Name ?? "?")} side={(hostSlot?.Side.ToString() ?? "?")}");
+
+                    // 10c: wrong pairId must be DENIED and leave the joiner's config untouched.
+                    PairOffer bogus = new() { PairId = "deadbeefdeadbeef", Name = "X", Endpoint = direct.Endpoint };
+                    AppConfig join3 = new() { MachineId = 97, Key = "", FirstRun = true, SavePathOverride = TestConfigPath("joiner3") };
+                    var res3 = PairingManager.JoinAt(bogus.Endpoint, bogus, join3, "X", 15302);
+                    if (res3.ok) step10.Add("join with WRONG pairId was accepted (must be denied)");
+                    if (join3.Key != "" || join3.Neighbors.Count != 0 || join3.MachineId != 97)
+                        step10.Add("denied joiner's config was modified");
+
+                    // 10d: broadcast discovery (informational — subnet broadcast
+                    // may not loop back on every network config; 10a-c are the
+                    // authoritative checks since JoinAt itself is unicast).
+                    List<PairOffer> offers = PairingManager.ScanForOffers(1500);
+                    bool sawHost = offers.Any(o => o.PairId == host.PairId);
+                    Console.WriteLine($"      (discovery scan: {offers.Count} window(s){(sawHost ? ", including the pairing host" : " — broadcast may not loop back here; unicast join above is authoritative")})");
+                }
+                finally { host.Dispose(); }
+
+                Console.WriteLine((step10.Count == 0 ? "PASS" : "FAIL") + "  step10: LAN pairing E2E (join+key install, re-pair in place, wrong-pairId denial)");
+                failures.AddRange(step10.Select(s => "step10: " + s));
+            }
+
+            // 10e: fresh-slot assignment with occupied ids/sides — a second
+            // host window whose config already holds ids 2,3 (sides Left,
+            // Right) on other machines must hand the joiner id 4 on Up.
+            {
+                List<string> step10e = new();
+                AppConfig host2Cfg = new()
+                {
+                    MachineId = 1, MachineName = "SELFTEST-PAIRHOST2", Port = 15200,
+                    Key = "***", FirstRun = false,
+                    SavePathOverride = TestConfigPath("pairhost2"),
+                    Neighbors =
+                    {
+                        new NeighborConfig { Side = NeighborSide.Left, MachineId = 2, Host = "10.88.0.2", Name = "TAKEN-2", Port = 15202 },
+                        new NeighborConfig { Side = NeighborSide.Right, MachineId = 3, Host = "10.88.0.3", Name = "TAKEN-3", Port = 15203 },
+                    },
+                };
+                string newKey2 = "second-window-key-e2e-0987654321";
+                using PairingManager host2 = new(host2Cfg);
+                try
+                {
+                    host2.StartHost(newKey2, rotatesKey: false, windowSeconds: 20, log: _ => { });
+                    PairOffer offer2 = new()
+                    {
+                        PairId = host2.PairId,
+                        Name = "SELFTEST-PAIRHOST2",
+                        HostId = 1,
+                        Port = 15200,
+                        ProtocolVer = Packet.ProtocolVersion,
+                        Endpoint = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, PairingManager.UdpPort),
+                    };
+                    AppConfig join4 = new() { MachineId = 96, MachineName = "SELFTEST-JOINER4", Port = 15303, Key = "", FirstRun = true, SavePathOverride = TestConfigPath("joiner4") };
+                    var res4 = PairingManager.JoinAt(offer2.Endpoint, offer2, join4, "SELFTEST-JOINER4", 15303);
+                    if (!res4.ok) step10e.Add("join against seeded host failed: " + res4.message);
+                    else
+                    {
+                        // The HOST assigned the joiner its id (first free: 4).
+                        if (join4.MachineId != 4) step10e.Add($"expected host-assigned id 4 (2,3 taken), got {join4.MachineId}");
+                        if (join4.Key != newKey2) step10e.Add("second window key not installed");
+                        if (join4.Neighbors.Count != 1 || join4.Neighbors[0].MachineId != 1 || join4.Neighbors[0].Host != "127.0.0.1")
+                            step10e.Add($"joiner neighbor entry wrong: count={join4.Neighbors.Count}");
+                        // The HOST's record of the joiner must use the first
+                        // FREE side (Up — Left/Right were seeded as taken).
+                        NeighborConfig? hostView = host2Cfg.Neighbors.FirstOrDefault(n => n.MachineId == 4);
+                        if (host2Cfg.Neighbors.Count != 3 || hostView == null)
+                            step10e.Add($"host did not record the joiner (neighbors={host2Cfg.Neighbors.Count})");
+                        else if (hostView.Side != NeighborSide.Up)
+                            step10e.Add($"host assigned side {hostView.Side}, expected Up (Left,Right taken)");
+                    }
+                    Console.WriteLine((step10e.Count == 0 ? "PASS" : "FAIL") + "  step10e: id/side assignment skips occupied slots (id 4, side Up)");
+                    failures.AddRange(step10e.Select(s => "step10e: " + s));
+                }
+                finally { host2.Dispose(); }
+            }
+
             sa.Start(installInputHooks: false);
             sb.Start(installInputHooks: false);
             // Both sessions share one real system clipboard, so the poll loop
@@ -59,10 +332,15 @@ public static class SelfTest
             sb.SetClipboardPolling(false);
 
             // ---- Step 1: links come up ----
-            if (!PumpUntil(() => sa.IsNeighborConnected(2) && sb.IsNeighborConnected(1), 15_000))
+            bool step1Ok = PumpUntil(() => sa.IsNeighborConnected(2) && sb.IsNeighborConnected(1), 15_000);
+            if (!step1Ok)
+            {
+                Console.WriteLine($"DIAG step1: A.conn(2)={sa.IsNeighborConnected(2)} B.conn(1)={sb.IsNeighborConnected(1)}");
+                Console.WriteLine($"DIAG step1: A='{sa.GetStatusString()}' B='{sb.GetStatusString()}'");
                 failures.Add("step1: links never came up");
+            }
 
-            if (failures.Count == 0)
+            if (step1Ok)
             {
                 Console.WriteLine("PASS  step1: mesh links up (handshake + key proof)");
 
@@ -227,19 +505,36 @@ public static class SelfTest
         return 1;
     }
 
-    private static AppConfig MakeConfig(uint id, string name, int port, uint neighborId, string neighborName, int neighborPort, NeighborSide side) => new()
+    private static AppConfig MakeConfig(uint id, string name, int port, uint neighborId, string neighborName, int neighborPort, NeighborSide side)
     {
-        MachineId = id,
-        MachineName = name,
-        Port = port,
-        Key = Key,
-        ShareClipboard = true,
-        FirstRun = false,
-        Neighbors =
+        AppConfig cfg = new()
         {
-            new NeighborConfig { Side = side, MachineId = neighborId, Host = "127.0.0.1", Name = neighborName, Port = (uint)neighborPort },
-        },
-    };
+            MachineId = id,
+            MachineName = name,
+            Port = port,
+            Key = "***",
+            ShareClipboard = true,
+            FirstRun = false,
+            Neighbors =
+            {
+                new NeighborConfig { Side = side, MachineId = neighborId, Host = "127.0.0.1", Name = neighborName, Port = (uint)neighborPort },
+            },
+        };
+        cfg.SavePathOverride = TestConfigPath($"cfg-{id}");
+        return cfg;
+    }
+
+    /// <summary>Self-test configs save HERE (temp dir), never to the real
+    /// %APPDATA%\OpenBorders\config.json — a pairing self-test once clobbered
+    /// the user's real config with test data. Non-negotiable for every
+    /// AppConfig the self-test creates.</summary>
+    private static string TestConfigPath(string name)
+    {
+        string dir = System.IO.Path.GetTempPath();
+        dir = System.IO.Path.Combine(dir, "openborders-selftest");
+        Directory.CreateDirectory(dir);
+        return System.IO.Path.Combine(dir, name + ".json");
+    }
 
     private static ulong ClipboardHash(string text)
     {

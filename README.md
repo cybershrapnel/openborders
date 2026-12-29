@@ -5,9 +5,12 @@ keyboard and clipboard across multiple Windows PCs. Built from scratch in
 C#/.NET 10 after a full reverse-engineering teardown of the original MWB
 installation on this machine (see `docs/RE-FINDINGS.md`).
 
-**Status: working.** All 7 self-test steps pass end-to-end (mesh + key-proof
-handshake, edge handoff, mouse forwarding, keyboard forwarding, clipboard
-sync, focus take-back). Verified on this PC 2026-12-29.
+**Status: working — v2.** All 10 self-test steps pass end-to-end (mesh +
+key-proof handshake, edge handoff, mouse/keyboard forwarding, clipboard sync,
+focus take-back, ALL mode, monitor-topology math, pairing crypto, and a full
+LAN-pairing E2E on loopback). v2 adds one-click LAN pairing (no more
+re-typing the key on every machine), one-click key rotation, and
+monitor-aware handoff landing. Verified on this PC 2026-12-29.
 
 ```
  ┌────────────┐   mouse/keyboard/clipboard   ┌────────────┐
@@ -37,6 +40,26 @@ First launch opens the **setup wizard**:
 4. Save → the app minimizes to the system tray. Right-click the tray icon for
    status, per-neighbor "Switch to", All-PC mode, clipboard toggle, setup and
    exit.
+
+### Adding a machine (v2 — no key re-typing)
+
+You never hand-type the shared key again:
+
+- **On a machine already in the grid:** tray → **"Pair new PC… (temporary
+  join window)"**. Optionally tick "rotate the key first". A ~2-minute join
+  window opens (UDP 15201); the list fills in as machines join. When the
+  window closes it simply stops accepting joiners.
+- **On the new machine:** tray → **"Join a PC on this network…"** → scan →
+  pick the host → join. The key, machine id and screen side are installed
+  and saved automatically; the grid reconnects.
+- The window itself is the authentication: short-lived, started only by a
+  physical click, LAN-only, and each joiner's key is wrapped with ECDH
+  (P-256 + HKDF + AES-256-GCM) so nothing usable travels in the clear.
+
+**Key compromise / expiry?** Tray → **"Rotate security key…"** — every
+*online* machine gets the new key over the wire and reconnects by itself.
+Machines that were offline keep the old key and re-join with a pairing
+window.
 
 Port **15200** was chosen deliberately: the real MWB uses 15100/15101, so both
 apps can run side by side during the transition.
@@ -81,6 +104,14 @@ input hooks off, real message pump) and verifies the whole stack:
 | 5 | Clipboard: A announces content, B requests, receives chunks, applies it |
 | 6 | Take-back: A reclaims focus, B yields, state resets |
 | 7 | ALL mode (Ctrl×4): input broadcasts BOTH ways (A→B and B→A inject) |
+| 8 | Monitor topology: wire round-trip, landing math (side-by-side + stacked), normalize/denormalize, garbage rejection, local layout round-trip |
+| 9 | Pairing crypto: ECDH symmetry, grant round-trip, wrong-nonce/pairId/tamper/truncation all denied |
+| 10 | LAN pairing E2E on loopback: real pairing window, join installs key + id/side, re-pair updates in place, wrong-pairId denied, broadcast discovery |
+| 10e | Slot assignment: joiner gets the first FREE id and side when earlier slots are taken |
+
+Steps 8–10 run **before** the mesh (pure logic + loopback UDP) and every
+test config writes to a temp dir — the self-test can never touch your real
+`%APPDATA%\OpenBorders\config.json`.
 
 **Run it after every change.** It caught five real bugs during development
 (enum exact-match dispatch, clipboard echo-guard `&&`/`||`, sync-context
@@ -105,32 +136,36 @@ openborders/
 │       └── mwb-svc/             #   MouseWithoutBordersSvc.exe
 └── src/OpenBorders/
     ├── OpenBorders.csproj       # net10.0-windows, WinForms, x64
-    ├── Program.cs               # entry: --selftest | tray app | first-run wizard
-    ├── SelfTest.cs              # the two-session end-to-end test
-    ├── Protocol/                # PacketType, Packet (24B header), CryptoSession (AES-GCM)
+    ├── Program.cs               # entry: --selftest | tray app | first-run wizard | firewall rules
+    ├── SelfTest.cs              # two-session end-to-end test + v2 steps 8-10
+    ├── Protocol/                # PacketType, Packet (24B header, v2 types 17-19), CryptoSession (AES-GCM)
     ├── Net/                     # PeerLink (one TCP peer), Mesh (listener + dialing)
-    ├── Core/                    # Session (the brain), AppConfig (JSON config), ClipboardSync
-    ├── Input/                   # Native (SendInput/Win32), Injector, InputHooks (LL hooks)
-    └── Ui/                      # SetupForm (wizard), TrayApp (notify icon)
+    ├── Core/                    # Session (the brain), AppConfig (JSON config), ClipboardSync, PairingManager (LAN pairing + key wrap)
+    ├── Input/                   # Native (SendInput/Win32), Injector, InputHooks (LL hooks), MonitorTopology (v2 layouts + landing)
+    └── Ui/                      # SetupForm (wizard), TrayApp (notify icon), PairHostForm + PairJoinForm (v2 pairing UI)
 ```
 
 ## Feature comparison vs. the original MWB
 
-| Feature | MWB | OpenBorders v1 |
+| Feature | MWB | OpenBorders v2 |
 |---|---|---|
 | Mouse/keyboard sharing across PCs | ✓ | ✓ |
 | Shared security key | ✓ | ✓ (AES-256-**GCM**, MWB uses fixed-IV AES) |
+| Adding a machine | re-type key + ids on every PC | ✓ **one-click LAN pairing window** (ECDH-wrapped key delivery, time-boxed) |
+| Key rotation | re-type everywhere | ✓ **one click**; online peers sync over the wire, offline re-join |
 | Edge handoff + screen matrix | ✓ 4 sides | ✓ 4 sides |
+| Multi-monitor handoff | treats desktop as one canvas | ✓ **monitor-aware landing** (per-machine topology exchange; lands on the right monitor) |
 | All-PC mode (Ctrl×4) | ✓ | ✓ |
 | Hotkeys Ctrl+Alt+F1..F4 / S / Q, Win+L take-back | partial | ✓ |
 | Clipboard sync (text + image) | ✓ + drag-drop relay | ✓ (text + image; **no drag-drop relay yet**) |
 | Ctrl+Alt+Del / SAS routing | ✓ (via service) | ✗ (needs a service; see MODDING.md) |
-| Config storage | registry | JSON file (backupable/diffable) |
-| Wire protocol | 32/64B fixed records | 24B header + GCM, versioned |
+| Config storage | registry | JSON file (backupable/diffable, `.bak` on every save) |
+| Wire protocol | 32/64B fixed records | 24B header + GCM, versioned (v2: topology/rotation/pairing) |
 | Elevation-aware input | ✓ (helper svc) | ✗ (runs at user level) |
 
-Deliberate non-goals for v1: drag-drop file relay, SAS/Ctrl+Alt+Del, per-user
-certificates (the shared passphrase is the trust root, same as MWB).
+Deliberate non-goals for v2: drag-drop file relay, SAS/Ctrl+Alt+Del, per-user
+certificates (the shared passphrase is the trust root, same as MWB — pairing
+just makes distributing it painless).
 
 ## Known limitations (v1)
 
@@ -145,5 +180,7 @@ certificates (the shared passphrase is the trust root, same as MWB).
 - **Pointer acceleration** affects forwarded relative moves on machines with
   "Enhance pointer precision" on (injected moves get accelerated like real
   ones). Absolute-move fallback exists for handoffs; see MODDING.md.
-- Self-test runs on one machine with a shared screen; multi-monitor geometry
-  and real two-PC behavior are verified by hand (the protocol is identical).
+- Self-test runs on one machine with a shared screen; the topology/landing
+  **math** is covered by step 8 (side-by-side and stacked layouts), but real
+  two-PC multi-monitor behavior is verified by hand (the protocol is
+  identical).

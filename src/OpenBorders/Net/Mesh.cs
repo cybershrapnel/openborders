@@ -70,6 +70,11 @@ public sealed class Mesh : IDisposable
         try
         {
             _listener = new TcpListener(IPAddress.Any, _cfg.Port);
+            // Allow rebinding while connections from a previous run or a
+            // mesh restart (key rotation) are still in TIME_WAIT — Windows
+            // holds them ~2 min and the default exclusive bind would fail
+            // the rebind (verified: .Server is settable pre-Start on .NET 10).
+            _listener.Server.ExclusiveAddressUse = false;
             _listener.Start();
             _acceptThread = new Thread(AcceptLoop) { IsBackground = true, Name = "Mesh-accept" };
             _acceptThread.Start();

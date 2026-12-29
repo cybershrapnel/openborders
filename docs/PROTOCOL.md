@@ -1,12 +1,19 @@
-# OpenBorders Wire Protocol v1
+# OpenBorders Wire Protocol v2
 
 Everything on the wire is **encrypted and authenticated**. This document is
 the contract between machines — if you change any of it, bump
 `Packet.ProtocolVersion` and expect old peers to reject you with an
 `Error(VersionMismatch)`.
 
+**v2 (current):** adds monitor-topology exchange (`Topology`), one-click
+key rotation (`KeyRotation`/`KeyAck`), monitor-aware handoff landing
+(`FocusGrant` carries a monitor index), and LAN pairing on UDP 15201
+(ECDH-wrapped key delivery — §10). v2 is a **semantic** bump: upgrade the
+whole grid at once; v1 peers are rejected with `VersionMismatch`.
+
 Source of truth: `Protocol/PacketType.cs`, `Protocol/Packet.cs`,
-`Protocol/CryptoSession.cs`, `Net/PeerLink.cs`.
+`Protocol/CryptoSession.cs`, `Net/PeerLink.cs`, `Input/MonitorTopology.cs`,
+`Core/PairingManager.cs`.
 
 ## 1. Transport & framing
 
@@ -35,7 +42,7 @@ On connect, the dialer sends `Hello`, the listener replies `HelloAck`:
 
 | Field | Hello | HelloAck |
 |---|---|---|
-| `HelloVersion` | protocol version (1) | same |
+| `HelloVersion` | protocol version (2) | same |
 | `HelloMachineId` | sender's id | sender's id |
 | `Nonce` | random 64-bit | **same nonce** (echo) |
 | `Name` | machine name (≤31 chars) | machine name |
@@ -94,7 +101,7 @@ Values are wire-stable: **never renumber; append new ones at the end.**
 | 2 | `HelloAck` | listener→dialer | same, Nonce echoed |
 | 3 | `InputMouse` | owner→driver target… (see §6) | Flags=MouseEvents, PA, PB, PData |
 | 4 | `InputKey` | driver→owner | VK, Scan, KeyFlags, UnicodeChar |
-| 5 | `FocusGrant` | taker→giver | PA=landing ratioX, PB=landing ratioY (0..1000) |
+| 5 | `FocusGrant` | taker→giver | PA=landing ratioX, PB=landing ratioY (0..1000), **PData=landing monitor index (v2; -1 = legacy virtual-desktop)** |
 | 6 | `FocusAck` | giver→taker | OwnerId, PData=ok(1)/refused(0) |
 | 7 | `OwnerTook` | broadcast | OwnerId |
 | 8 | `Yield` | old owner→new | — (park your cursor) |
@@ -106,6 +113,9 @@ Values are wire-stable: **never renumber; append new ones at the end.**
 | 14 | `ClipboardEnd` | holder→receiver | PData=1 ok / 0 fail |
 | 15 | `Bye` | either | graceful shutdown |
 | 16 | `Error` | either | ErrorCode |
+| 17 | `Topology` | unicast, on link-up | `TopoBlob` = encoded monitor layout (§8) |
+| 18 | `KeyRotation` | giver→peer | `KeyBytes` = u32 LE length + UTF-8 new key (§9) |
+| 19 | `KeyAck` | peer→giver | — (no payload) |
 
 `ErrorCodes`: `1=BadKey`, `2=VersionMismatch`, `3=IdConflict`, `4=Busy`.
 `ClipboardFormats`: `1=Text` (UTF-16LE), `2=Image` (PNG).
@@ -130,8 +140,13 @@ self-test step 3).
   receiver injects `SendInput(MOUSEEVENTF_MOVE)` deltas. ALL mode broadcasts
   the same relative deltas to everyone — every machine's input stays native
   and every peer injects it (MWB `DesMachineID = ID.ALL` semantics).
-- **Absolute move** (handoff landing only): PA/PB normalized 0..65535
-  against the *virtual desktop*; receiver maps to its own screen.
+- **Absolute move** (handoff landing only): PA/PB normalized 0..65535.
+  v2: normalized **within the monitor the cursor is leaving** (not the whole
+  virtual desktop), and `FocusGrant`'s PData names the monitor on the
+  *receiver* to land on (index into the receiver's published `Topology`;
+  -1 = legacy whole-desktop normalization). This is what stops a handoff
+  from clicking a button on the wrong monitor when machines have different
+  layouts.
 - Buttons/wheel/X: PA/PB unused; `PData` = wheel delta (signed 16-bit) or
   x-button number.
 
@@ -159,10 +174,100 @@ on the receiver side is an **OR**: skip an announce when `hash == localHash`
 *or* `hash == lastAppliedHash` (using AND re-announced forever — real bug,
 caught by the GUI smoke test).
 
-## 8. Versioning rules
+## 8. Monitor topology (v2)
+
+Every machine publishes its monitor layout so handoffs can land on the
+*right* monitor instead of treating each PC as one big screen.
+
+- **When:** each side sends `Topology` to a peer as soon as that link comes
+  up (`Session.SendTopologyTo` on neighbor-connected). Layout changes are
+  picked up on the next link-up (reconnect / key rotation restart).
+- **Wire (`TopoBlob`, `Input/MonitorTopology.cs`):**
+  `u32 LE count` + 20 bytes per monitor, count ≤ 32:
+
+  | Offset | Size | Field |
+  |---|---|---|
+  | 0 | 4 | i32 Left |
+  | 4 | 4 | i32 Top |
+  | 8 | 4 | i32 Width |
+  | 12 | 4 | i32 Height |
+  | 16 | 4 | u32 IsPrimary (0/1) |
+
+  Coordinates are in the same virtual-desktop space `SetCursorPos` uses
+  (per-monitor DPI virtualization off). Garbage/short blobs decode to an
+  empty list → landing falls back to legacy mode (-1).
+- **Landing:** the focus **giver** computes the landing using the
+  **receiver's** published topology: pick the monitor adjacent on the handoff
+  side (`PickLandingMonitorIndex`), normalize the cursor position within the
+  monitor being left, and put that monitor's index in `FocusGrant` PData.
+  The receiver denormalizes inside the targeted monitor and injects the
+  absolute move there. PData = -1 (or an out-of-range index) → legacy
+  whole-virtual-desktop normalization (v1 behavior).
+
+## 9. Key rotation (v2)
+
+One click rotates the grid-wide key without re-typing it anywhere:
+
+```
+rotating machine                    peer (online)
+  │ generate/enter new key             
+  │ save config (new key)               
+  │ KeyRotation(KeyBytes=new key) ────▶ │  (encrypted under the OLD mesh key)
+  │                                     │ save config, rebuild mesh with new key
+  │ ◀──────────────────────── KeyAck ── │  (under the NEW key)
+  │ restart mesh with new key           
+```
+
+- Peers that are **offline** keep the old key and must re-join via a pairing
+  window (§10) — their links simply fail GCM auth until then (Mesh retries,
+  logs, and the tray shows the peer down).
+- The listener allows rebinding (`ExclusiveAddressUse=false`) so the mesh can
+  restart in-place while old sockets are in TIME_WAIT.
+- Self-test coverage: steps 8/9 (wire round-trips, crypto) + 10 (full pairing
+  E2E on loopback).
+
+## 10. LAN pairing (v2, UDP 15201)
+
+Kills the "key expired / re-type it on every client" pain: the host opens a
+**time-boxed pairing window** (default 120 s, started only by a physical
+click); joiners on the LAN discover it and receive the current key wrapped
+for them. The window itself is the authentication — short-lived, explicit,
+LAN-only.
+
+```
+host (PairingManager.StartHost)              joiner (PairingManager.JoinAt)
+  │ bind UDP *:15201                           
+  │ (optional: rotate key first)               
+  │ ◀──────────── probe (broadcast/unicast) ── │  discovery: "Scan for PCs…"
+  │ ──────────── offer{pairId,hostId,port,ver} ▶ │
+  │ ◀──────────── join{pairId,nonce,name,...} ─ │  ECDH P-256 keypair generated
+  │   assign free id + side, save config       
+  │   wrap key: AES-256-GCM                    
+  │ ──────────── grant{wrap,tag,...} ─────────▶ │  unwrap with HKDF(ECDH, pairId)
+  │                                             │ install key+neighbor, save, done
+```
+
+- **Crypto (`PairingCrypto`):** ephemeral ECDH P-256 per join →
+  HKDF-SHA256 (salt = `pairId`, fixed info) → 32-byte wrap key →
+  AES-256-GCM; AAD binds `pairId`+`nonce` so a grant can't be replayed
+  across windows or machines. Wrong pairId / tampered / truncated ciphertext
+  ⇒ `deny` (self-test step 9 covers all four rejection paths).
+- **Messages** are small JSON (`V`, `T`=probe/offer/join/grant/deny,
+  `PairId`, `Ver`, …); `Ver` must equal `Packet.ProtocolVersion` (v2) or the
+  host refuses with `deny`.
+- **Slot assignment:** the host mints the joiner a free machine id and the
+  first free side slot; re-pairs from the same IP/name update that slot
+  in place (name refresh, same id/side).
+- The host unicasts the grant back to the joiner's source address — no
+  multicast trust required. Broadcast discovery is best-effort (some
+  networks don't loop it back); unicast join by address always works.
+- Firewall: `Program.cs` adds best-effort rules at startup (TCP grid port +
+  UDP 15201, add-only-if-missing, needs admin to stick).
+
+## 11. Versioning rules
 
 1. Additive changes (new packet type, new payload field at the end) → keep
-   version 1, old peers ignore what they don't know.
+   the current version; old peers ignore what they don't know.
 2. Semantic changes (renamed fields, changed units, new crypto) → bump
    `ProtocolVersion`; mismatch ⇒ `Error(VersionMismatch)` + close.
 3. Never reuse a renumbered type value.

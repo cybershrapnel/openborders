@@ -1,3 +1,4 @@
+using System.Text;
 using OpenBorders.Input;
 using OpenBorders.Net;
 using OpenBorders.Protocol;
@@ -58,6 +59,10 @@ public sealed class Session : IInputSink
     private bool _cursorParked;
     private bool _relayParking;            // set when a chaining grant is in flight
 
+    // ---- multi-monitor topology (v2) ----
+    private List<MonitorRect> _myMonitors = new();                 // my layout, wire order
+    private readonly Dictionary<uint, List<MonitorRect>> _peerTopology = new(); // peer id -> their published layout
+
     // ---- movement tracking ----
     private int _lastForwardX = -1, _lastForwardY = -1;   // driven-mode delta base
     private int _lastLocalX = -1, _lastLocalY = -1;       // free-mode move tracking
@@ -86,6 +91,7 @@ public sealed class Session : IInputSink
     /// scenarios (self-test) where no global hooks should be grabbed.</summary>
     public void Start(bool installInputHooks = true)
     {
+        _myMonitors = MonitorTopology.GetLocalMonitors();
         _mesh = new Mesh(_cfg);
         _mesh.PacketReceived += OnPacket;
         _mesh.NeighborChanged += OnNeighborChanged;
@@ -100,7 +106,7 @@ public sealed class Session : IInputSink
         if (_cfg.ShareClipboard)
             _clipboard.Start();
 
-        Log($"session started: id={_cfg.MachineId} name={_cfg.MachineName} port={_cfg.Port} hooks={installInputHooks}");
+        Log($"session started: id={_cfg.MachineId} name={_cfg.MachineName} port={_cfg.Port} hooks={installInputHooks} monitors={_myMonitors.Count}");
     }
 
     public void Stop()
@@ -264,6 +270,9 @@ public sealed class Session : IInputSink
             case PacketType.OwnerTook: HandleOwnerTook(p); break;
             case PacketType.Yield: HandleYield(p); break;
             case PacketType.OwnerAll: HandleOwnerAll(p); break;
+            case PacketType.Topology: HandleTopology(p); break;
+            case PacketType.KeyRotation: HandleKeyRotation(p); break;
+            case PacketType.KeyAck: Log($"machine {p.Src} confirmed the new security key"); break;
             case PacketType.Bye:
                 // Peer going away: if it was driving me, take back control.
                 lock (_stateLock)
@@ -353,12 +362,24 @@ public sealed class Session : IInputSink
                 return;
             }
 
-            // Land the cursor at the requested ratios on MY desktop.
-            Native.RECT d = Native.GetVirtualDesktopBounds();
-            int landX = d.left + (int)((long)p.PA * (d.right - d.left) / 65535);
-            int landY = d.top + (int)((long)p.PB * (d.bottom - d.top) / 65535);
-            int normX = (int)((long)(landX - d.left) * 65535 / Math.Max(1, d.right - d.left));
-            int normY = (int)((long)(landY - d.top) * 65535 / Math.Max(1, d.bottom - d.top));
+            // v2: land on the RIGHT monitor. p.PData indexes into MY OWN
+            // monitor list (the peer picked it from the topology I publish);
+            // -1 or out of range = legacy virtual-desktop mapping.
+            MonitorRect landMonRect;
+            if (p.PData >= 0 && p.PData < _myMonitors.Count)
+                landMonRect = _myMonitors[p.PData];
+            else
+            {
+                Native.RECT dv = Native.GetVirtualDesktopBounds();
+                landMonRect = new MonitorRect(dv.left, dv.top, dv.right - dv.left, dv.bottom - dv.top, true);
+            }
+            int landX = landMonRect.Left + (int)((long)Math.Clamp(p.PA, 0, 65535) * Math.Max(1, landMonRect.Width) / 65535);
+            int landY = landMonRect.Top + (int)((long)Math.Clamp(p.PB, 0, 65535) * Math.Max(1, landMonRect.Height) / 65535);
+            // SendInput absolute coords normalize over the WHOLE virtual
+            // desktop, so convert the pixel landing spot back.
+            Native.RECT vd = Native.GetVirtualDesktopBounds();
+            int normX = (int)((long)(landX - vd.left) * 65535 / Math.Max(1, vd.right - vd.left));
+            int normY = (int)((long)(landY - vd.top) * 65535 / Math.Max(1, vd.bottom - vd.top));
             Injector.MoveAbsolute(normX, normY);
             InjectedMouse?.Invoke(MouseEvents.Move | MouseEvents.Absolute, normX, normY);
             _lastLocalX = landX;
@@ -454,7 +475,13 @@ public sealed class Session : IInputSink
     {
         lock (_stateLock)
         {
-            if (!connected)
+            if (connected)
+            {
+                // v2: publish my monitor layout so the peer can land focus on
+                // the RIGHT monitor (per-monitor handoff, not "one big screen").
+                SendTopologyTo(peerId);
+            }
+            else
             {
                 if (_controlledBy == peerId)
                 {
@@ -528,23 +555,39 @@ public sealed class Session : IInputSink
             return;
         }
 
-        // Landing ratios: preserve the across-axis position proportionally;
-        // the across-axis lands at the far edge of the target (small ratio for
-        // right/down targets, near-65535 for left/up targets).
+        // Landing ratios (v2, monitor-aware): the across-axis position is
+        // preserved proportionally WITHIN THE MONITOR the cursor is leaving —
+        // normalizing over the whole virtual desktop treated every PC as one
+        // big screen and landed cursors on the wrong monitor (stray clicks).
+        // The along-axis lands at the far edge of the target monitor. The
+        // target monitor index comes from the peer's published topology
+        // (-1 = peer hasn't published one; legacy virtual-desktop mapping).
+        MonitorRect? myMon = MonitorTopology.At(_myMonitors, x, y);
+        int refLeft, refTop, refW, refH;
+        if (myMon is MonitorRect mm)
+        {
+            refLeft = mm.Left; refTop = mm.Top;
+            refW = Math.Max(1, mm.Width); refH = Math.Max(1, mm.Height);
+        }
+        else
+        {
+            refLeft = d.left; refTop = d.top;
+            refW = Math.Max(1, d.right - d.left); refH = Math.Max(1, d.bottom - d.top);
+        }
+
         int ratioX, ratioY;
-        int width = Math.Max(1, d.right - d.left);
-        int height = Math.Max(1, d.bottom - d.top);
         switch (s)
         {
             case NeighborSide.Right:
-                ratioX = 512; ratioY = (int)((long)(y - d.top) * 65535 / height); break;
+                ratioX = 512; ratioY = (int)((long)(y - refTop) * 65535 / refH); break;
             case NeighborSide.Left:
-                ratioX = 65000; ratioY = (int)((long)(y - d.top) * 65535 / height); break;
+                ratioX = 65000; ratioY = (int)((long)(y - refTop) * 65535 / refH); break;
             case NeighborSide.Down:
-                ratioY = 512; ratioX = (int)((long)(x - d.left) * 65535 / width); break;
+                ratioY = 512; ratioX = (int)((long)(x - refLeft) * 65535 / refW); break;
             default: // Up
-                ratioY = 65000; ratioX = (int)((long)(x - d.left) * 65535 / width); break;
+                ratioY = 65000; ratioX = (int)((long)(x - refLeft) * 65535 / refW); break;
         }
+        int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, s, myMon);
 
         _lastHandoffMs = now;
         _pendingGrantTarget = neighbor.MachineId;
@@ -557,7 +600,7 @@ public sealed class Session : IInputSink
             TrySend(Packet.Create(PacketType.Yield, _cfg.MachineId, _controlledBy), _controlledBy);
 
         _relayParking = false;
-        SendFocusGrant(neighbor.MachineId, ratioX, ratioY);
+        SendFocusGrant(neighbor.MachineId, ratioX, ratioY, landMonitor);
         Log($"edge handoff: granting focus to machine {neighbor.MachineId} ({s})");
     }
 
@@ -584,23 +627,35 @@ public sealed class Session : IInputSink
             if (_mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
                 return;
 
+            MonitorRect? myMon = MonitorTopology.At(_myMonitors, pt.x, pt.y);
+            int refLeft, refTop, refW, refH;
+            if (myMon is MonitorRect mm)
+            {
+                refLeft = mm.Left; refTop = mm.Top;
+                refW = Math.Max(1, mm.Width); refH = Math.Max(1, mm.Height);
+            }
+            else
+            {
+                refLeft = d.left; refTop = d.top;
+                refW = Math.Max(1, d.right - d.left); refH = Math.Max(1, d.bottom - d.top);
+            }
+
             int ratioX, ratioY;
-            int width = Math.Max(1, d.right - d.left);
-            int height = Math.Max(1, d.bottom - d.top);
             switch (side.Value)
             {
-                case NeighborSide.Right: ratioX = 512; ratioY = (int)((long)(pt.y - d.top) * 65535 / height); break;
-                case NeighborSide.Left: ratioX = 65000; ratioY = (int)((long)(pt.y - d.top) * 65535 / height); break;
-                case NeighborSide.Down: ratioY = 512; ratioX = (int)((long)(pt.x - d.left) * 65535 / width); break;
-                default: ratioY = 65000; ratioX = (int)((long)(pt.x - d.left) * 65535 / width); break;
+                case NeighborSide.Right: ratioX = 512; ratioY = (int)((long)(pt.y - refTop) * 65535 / refH); break;
+                case NeighborSide.Left: ratioX = 65000; ratioY = (int)((long)(pt.y - refTop) * 65535 / refH); break;
+                case NeighborSide.Down: ratioY = 512; ratioX = (int)((long)(pt.x - refLeft) * 65535 / refW); break;
+                default: ratioY = 65000; ratioX = (int)((long)(pt.x - refLeft) * 65535 / refW); break;
             }
+            int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, side.Value, myMon);
 
             _suppressSide = side.Value;
             _suppressAnchorX = pt.x;
             _suppressAnchorY = pt.y;
             _pendingGrantTarget = neighbor.MachineId;
             _relayParking = true; // on ack: park my (now stale) cursor
-            SendFocusGrant(neighbor.MachineId, ratioX, ratioY);
+            SendFocusGrant(neighbor.MachineId, ratioX, ratioY, landMonitor);
             Log($"chained edge handoff: granting focus onward to machine {neighbor.MachineId}");
         }
     }
@@ -630,7 +685,16 @@ public sealed class Session : IInputSink
             _lastForwardX = -1;
             _pendingGrantTarget = neighborId;
             _relayParking = false;
-            SendFocusGrant(neighborId, 32768, 32768); // land mid-screen
+            // v2: land at the center of the peer's PRIMARY monitor — not the
+            // center of their whole virtual desktop (which could be monitor
+            // #3 of 4 on a big multi-screen wall).
+            int landMon = -1;
+            if (_peerTopology.TryGetValue(neighborId, out List<MonitorRect>? peerMonos) && peerMonos.Count > 0)
+            {
+                landMon = peerMonos.FindIndex(m => m.IsPrimary);
+                if (landMon < 0) landMon = 0;
+            }
+            SendFocusGrant(neighborId, 32768, 32768, landMon);
             Log($"requesting focus from machine {neighborId}");
         }
     }
@@ -680,6 +744,114 @@ public sealed class Session : IInputSink
             }
             StatusChanged?.Invoke();
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Key rotation (v2) — the "re-typing the key on every PC" fix. One
+    // click rotates the grid key; every CONNECTED peer receives it over the
+    // wire (authenticated under the old key), saves it, acks, and restarts
+    // its mesh. Offline peers keep the old key and must re-join through a
+    // pairing window (tray -> "Pair new PC...").
+    // ------------------------------------------------------------------
+
+    /// <summary>Rotate the grid-wide security key from the tray/UI.</summary>
+    public void RotateKeyFromUi(string? explicitKey = null)
+    {
+        string newKey = string.IsNullOrWhiteSpace(explicitKey) ? AppConfig.GenerateKey() : explicitKey!.Trim();
+        lock (_stateLock)
+        {
+            _cfg.Key = newKey;
+            _cfg.Save();
+            // Focus state resets — the mesh is about to restart.
+            _controlledBy = 0;
+            _allMode = false;
+            _allHost = 0;
+            _lastForwardX = -1;
+            _pendingGrantTarget = 0;
+            _relayParking = false;
+            UnparkCursorLocked();
+        }
+        BroadcastKeyRotation(newKey);
+        Log("security key rotated; mesh restarting on the new key");
+        // Let the broadcast flush, then rebuild the mesh on the new key.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(1200);
+            ReloadMesh();
+        });
+        StatusChanged?.Invoke();
+    }
+
+    /// <summary>Tell every connected peer the new key (used by rotation and
+    /// by the pairing host form when it rotates before opening a window).</summary>
+    public void BroadcastKeyRotation(string newKey)
+    {
+        Packet p = Packet.Create(PacketType.KeyRotation, _cfg.MachineId, MachineIds.All);
+        p.KeyBytes = Encoding.UTF8.GetBytes(newKey);
+        try { _mesh?.SendToAll(p); }
+        catch (Exception ex) { Log($"key rotation broadcast failed: {ex.Message}"); }
+    }
+
+    private void HandleKeyRotation(Packet p)
+    {
+        string? newKey = p.KeyBytes is { Length: > 0 } kb ? Encoding.UTF8.GetString(kb) : null;
+        if (string.IsNullOrWhiteSpace(newKey) || newKey.Length < 12)
+        {
+            Log($"ignoring malformed KeyRotation from {p.Src}");
+            return;
+        }
+        // The packet is GCM-authenticated under the CURRENT key — only a
+        // key-holder (a real peer) could have sent this.
+        _cfg.Key = newKey;
+        _cfg.Save();
+        // Ack FIRST (still on the old key, so the rotator can read it), then
+        // restart on the new one after a small jitter (avoids reconnect
+        // storms when many peers rotate at once).
+        try { _mesh?.SendTo(p.Src, Packet.Create(PacketType.KeyAck, _cfg.MachineId, p.Src)); }
+        catch { }
+        Log($"security key rotated by {p.Src}; mesh restarting on the new key");
+        lock (_stateLock)
+        {
+            _controlledBy = 0;
+            _allMode = false;
+            _allHost = 0;
+            _lastForwardX = -1;
+            _pendingGrantTarget = 0;
+            _relayParking = false;
+            UnparkCursorLocked();
+        }
+        int jitterMs = Random.Shared.Next(300, 1500);
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(jitterMs);
+            ReloadMesh();
+        });
+        StatusChanged?.Invoke();
+    }
+
+    /// <summary>Tear down the mesh and rebuild it from the (possibly changed)
+    /// config — used after key rotation. Input hooks and clipboard stay up;
+    /// peers reconnect via the normal dial rules.</summary>
+    private void ReloadMesh()
+    {
+        try { _mesh?.Dispose(); } catch { }
+        lock (_stateLock)
+        {
+            _mesh = null;
+            _peerTopology.Clear();
+            Mesh mesh = new(_cfg);
+            mesh.PacketReceived += OnPacket;
+            mesh.NeighborChanged += OnNeighborChanged;
+            mesh.StatusChanged += () => StatusChanged?.Invoke();
+            _mesh = mesh;
+        }
+        try
+        {
+            _mesh.Start();
+            Log("mesh restarted (config reloaded)");
+        }
+        catch (Exception ex) { Log($"mesh restart failed: {ex.Message}"); }
+        StatusChanged?.Invoke();
     }
 
     private void HandleTakeBackAndLock()
@@ -796,12 +968,39 @@ public sealed class Session : IInputSink
     // Helpers
     // ------------------------------------------------------------------
 
-    private void SendFocusGrant(uint targetId, int ratioX, int ratioY)
+    private void SendFocusGrant(uint targetId, int ratioX, int ratioY, int monitorIndex)
     {
         Packet p = Packet.Create(PacketType.FocusGrant, _cfg.MachineId, targetId);
         p.PA = ratioX;
         p.PB = ratioY;
+        p.PData = monitorIndex; // index into the receiver's published topology; -1 = legacy
         TrySend(p, targetId);
+    }
+
+    /// <summary>v2: publish my monitor layout to one peer (on link-up).</summary>
+    private void SendTopologyTo(uint peerId)
+    {
+        Packet p = Packet.Create(PacketType.Topology, _cfg.MachineId, peerId);
+        p.TopoBlob = MonitorTopology.Encode(_myMonitors);
+        TrySend(p, peerId);
+    }
+
+    /// <summary>Index (in the peer's published topology order) of the monitor
+    /// their cursor should land on, or -1 when we don't know their layout yet
+    /// (the receiver then falls back to legacy virtual-desktop mapping).</summary>
+    private int PickLandingMonitorIndex(uint peerId, NeighborSide side, MonitorRect? fromMonitor)
+    {
+        if (!_peerTopology.TryGetValue(peerId, out List<MonitorRect>? peerMonos) || peerMonos.Count == 0)
+            return -1;
+        return MonitorTopology.PickLandingIndex(peerMonos, side, fromMonitor);
+    }
+
+    private void HandleTopology(Packet p)
+    {
+        List<MonitorRect> monitors = MonitorTopology.Decode(p.TopoBlob ?? Array.Empty<byte>());
+        if (monitors.Count == 0) return;
+        lock (_stateLock) _peerTopology[p.Src] = monitors;
+        Log($"peer {p.Src} topology: {monitors.Count} monitor(s)");
     }
 
     private void SendFocusAck(uint toId, bool ok)
@@ -881,7 +1080,7 @@ public sealed class Session : IInputSink
                 return _allHost == _cfg.MachineId ? "ALL mode (host)" : $"ALL mode (peer of {_allHost})";
             if (_controlledBy != 0) return $"Controlled by machine {_controlledBy}";
             int links = _mesh?.ReadyLinkCount ?? 0;
-            return $"Free — {links} link(s) up";
+            return $"Free — {links} link(s) up · {_myMonitors.Count} monitor(s)";
         }
     }
 
@@ -894,6 +1093,16 @@ public sealed class Session : IInputSink
     {
         get { lock (_stateLock) return _controlledBy; }
     }
+
+    /// <summary>Self-test/debug: how many monitors the peer published
+    /// (0 = not known yet).</summary>
+    public int PeerTopologyMonitorCount(uint peerId)
+    {
+        lock (_stateLock) return _peerTopology.TryGetValue(peerId, out List<MonitorRect>? l) ? l.Count : 0;
+    }
+
+    /// <summary>How many monitors this machine has (v2 topology).</summary>
+    public int MyMonitorCount { get { lock (_stateLock) return _myMonitors.Count; } }
 
     internal static void Log(string msg)
     {
