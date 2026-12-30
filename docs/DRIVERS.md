@@ -120,12 +120,16 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
 ## Build system survey (dev box findings)
 
 - **Toolchain**: VS 2022 BuildTools (MSVC 14.44) + WDK/SDK **10.0.26100**
-  installed. The standalone WDK does **not** register the `WindowsUserModeDriver10.0` /
-  `WindowsKernelModeDriver10.0` MSBuild platform toolsets into BuildTools
-  (MSB8020), so samples build in **NuGet package mode** instead:
-  `packages.config` → `Microsoft.Windows.WDK.x64 10.0.28000.3231` +
-  `Microsoft.Windows.SDK.CPP.x64`, wired by the repo's root
-  `Directory.Build.props`. `nuget.exe restore` + plain `msbuild` then works.
+  installed. The standalone WDK (winget `Microsoft.WindowsWDK.10.0.26100`) does
+  **not** register the `WindowsUserModeDriver10.0` / `WindowsKernelModeDriver10.0` /
+  `WindowsApplicationForDrivers10.0` MSBuild platform toolsets into BuildTools
+  (MSB8020). The NuGet package mode (WDS `packages.config` →
+  `Microsoft.Windows.WDK.x64 10.0.28000.3231`, wired by the repo's root
+  `Directory.Build.props`) supplies `WindowsSdkDir`/`WDKContentRoot` but — verified
+  by grep — has **no toolset-registration consumers**; it does not fix MSB8020
+  either. The registered fix is the **WDK VS component**:
+  `vs_installer.exe modify --add Component.Microsoft.Windows.DriverKit.BuildTools`
+  (the same component the WDS `BuildEnvironment.ps1` probes via vswhere).
 - **VDD repo** (`VirtualDrivers/Virtual-Display-Driver`, MIT): both drivers are
   MSBuild solutions using those same driver toolsets
   (`MttVDD.vcxproj` = UserMode, audio `Main.vcxproj` = KernelMode), so the same
