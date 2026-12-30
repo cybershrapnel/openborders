@@ -1253,6 +1253,113 @@ public static class SelfTest
                 if (step20.Count > 0)
                     failures.Add("step20: frame-export reader (" + string.Join("; ", step20) + ")");
             }
+
+            // ---- step21: frame-export E2E — a fake producer (real Win32
+            // section + event, animated OBEX frames) through FrameExportReader
+            // -> ScreenServer -> viewer stream. Proves the whole M5 path with
+            // no driver installed; SKIPs when a real driver owns instance 0.
+            {
+                List<string> step21 = new();
+                bool skipped = false;
+                FakeExportProducer? producer = null;
+                ScreenServer? srv = null;
+                try
+                {
+                    const int vw = 640, vh = 360;
+                    producer = FakeExportProducer.TryCreate(0, vw, vh);
+                    if (producer == null) skipped = true;
+                    else
+                    {
+                        // Session-local names for the test (non-elevated processes
+                        // cannot create Global\ sections); restored in finally.
+                        FrameExportReader.SectionPrefix = FakeExportProducer.TestSecPrefix;
+                        FrameExportReader.EventPrefix = FakeExportProducer.TestEventPrefix;
+                        AppConfig feCfg = new()
+                        {
+                            MachineId = 21, MachineName = "SELFTEST-FEEXPORT", Port = 15407,
+                            Key = Guid.NewGuid().ToString("N"), FirstRun = false,
+                            VirtualMonitorsEnabled = true,
+                            SavePathOverride = TestConfigPath("frame-export"),
+                        };
+                        srv = new ScreenServer(feCfg);
+                        srv.Start();
+                        producer.Start();
+                        Thread.Sleep(300); // producer publishes frame 0 immediately
+
+                        ScreenClient cli = new("127.0.0.1", ScreenServer.PortFor(15407), feCfg.Key);
+                        ScreenClient.MonitorInfo[] mons = cli.Handshake(18);
+                        int phys = MonitorTopology.GetLocalMonitors().Count;
+                        if (mons.Length != phys + 1)
+                            step21.Add($"expected {phys + 1} monitors ({phys} physical + 1 virtual), got {mons.Length}");
+                        else if (mons[^1].Width != vw || mons[^1].Height != vh)
+                            step21.Add($"virtual monitor reports {mons[^1].Width}x{mons[^1].Height}, want {vw}x{vh}");
+                        else
+                        {
+                            cli.StartView(mons.Length - 1);
+                            List<byte[]> frames = new();
+                            object fl = new();
+                            cli.Frame += f => { lock (fl) { if (frames.Count < 4) frames.Add(f); } };
+                            for (int i = 0; i < 60 && frames.Count < 2; i++) Thread.Sleep(100);
+                            if (frames.Count < 2) step21.Add("fewer than 2 frames from the virtual monitor within 6 s");
+                            else
+                            {
+                                using MemoryStream msA = new(frames[0]);
+                                using Bitmap ba = (Bitmap)Image.FromStream(msA);
+                                using MemoryStream msB = new(frames[frames.Count - 1]);
+                                using Bitmap bb = (Bitmap)Image.FromStream(msB);
+                                if (Math.Abs(ba.Width - vw) > 2 || Math.Abs(ba.Height - vh) > 2)
+                                    step21.Add($"streamed frame {ba.Width}x{ba.Height} != {vw}x{vh}");
+                                else
+                                {
+                                    // Producer animates (sweep bar + scrolling gradient):
+                                    // sampled pixels must differ between first and last frame.
+                                    bool differs = false;
+                                    for (int yy = 16; yy < Math.Min(ba.Height, bb.Height) && !differs; yy += 23)
+                                        for (int xx = 16; xx < Math.Min(ba.Width, bb.Width); xx += 29)
+                                        {
+                                            Color ca = ba.GetPixel(xx, yy), cb = bb.GetPixel(xx, yy);
+                                            if (Math.Abs(ca.R - cb.R) + Math.Abs(ca.G - cb.G) + Math.Abs(ca.B - cb.B) > 16)
+                                            { differs = true; break; }
+                                        }
+                                    if (!differs) step21.Add("virtual monitor frames look static — producer motion not visible");
+                                }
+                            }
+
+                            // View-only guard: input aimed at the virtual monitor must be dropped.
+                            List<string> inj = new();
+                            object il = new();
+                            srv.InputInjected += m => { lock (il) { inj.Add(m); } };
+                            ScreenClient ctl = new("127.0.0.1", ScreenServer.PortFor(15407), feCfg.Key);
+                            ctl.Handshake(19);
+                            ctl.StartView(mons.Length - 1);
+                            Thread.Sleep(200); // let the view command land before input
+                            ctl.SendMouseMove(10000, 10000);
+                            ctl.SendKey(0x42, 0x20, false, false);
+                            Thread.Sleep(300);
+                            lock (il) if (inj.Count != 0) step21.Add($"input reached a virtual monitor ({inj.Count} injections)");
+                            ctl.Dispose();
+                        }
+                        cli.Dispose();
+                    }
+                }
+                catch (Exception ex) { step21.Add("exception: " + ex.Message); }
+                finally
+                {
+                    FrameExportReader.SectionPrefix = @"Global\OpenBorders.FrameExport.";
+                    FrameExportReader.EventPrefix = @"Global\OpenBorders.FrameExport.Ready.";
+                    srv?.Dispose();
+                    producer?.Dispose();
+                }
+                if (skipped)
+                    Console.WriteLine("SKIP  step21: frame-export E2E (test section unavailable, err=" + FakeExportProducer.LastError + ")");
+                else
+                {
+                    Console.WriteLine((step21.Count == 0 ? "PASS" : "FAIL")
+                        + "  step21: frame-export E2E (fake producer -> reader -> screen server -> viewer + view-only guard)");
+                    foreach (string s in step21) Console.WriteLine("      - " + s);
+                    failures.AddRange(step21.Select(s => "step21: " + s));
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -1335,5 +1442,133 @@ public static class SelfTest
             Application.DoEvents();
             Thread.Sleep(15);
         }
+    }
+}
+
+/// <summary>Self-test-only fake MttVDD export tap: creates the real named
+/// section + event (Global\OpenBorders.FrameExport.N / .Ready.N) and streams
+/// animated OBEX frames into them, so step21 can exercise the full reader →
+/// screen-server → viewer path without a driver installed. TryCreate returns
+/// null when the instance is already taken (a real driver owns it) — the step
+/// then SKIPs.</summary>
+file sealed class FakeExportProducer : IDisposable
+{
+    // Session-local names: a non-elevated process cannot create Global\
+    // sections (err 5). step21 points FrameExportReader at these too.
+    public const string TestSecPrefix = @"Local\OpenBorders.FrameExport.Test.";
+    public const string TestEventPrefix = @"Local\OpenBorders.FrameExport.Test.Ready.";
+    public static int LastError;
+
+    const uint PageReadWrite = 0x04;
+    const uint FileMapWrite = 0x02;
+    const uint ErrorAlreadyExists = 183;
+    const uint ObexMagic = 0x5845424F;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileMappingW(IntPtr file, IntPtr attrs, uint protect, uint maxHigh, uint maxLow, string name);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateEventW(IntPtr attrs, bool manualReset, bool initialState, string name);
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr MapViewOfFile(IntPtr mapping, uint access, uint offsetHigh, uint offsetLow, UIntPtr numberOfBytes);
+
+    [DllImport("kernel32.dll")]
+    static extern bool UnmapViewOfFile(IntPtr address);
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll")]
+    static extern bool SetEvent(IntPtr handle);
+
+    readonly IntPtr _section, _event, _view;
+    readonly byte[] _frame;
+    Thread? _thread;
+    volatile bool _stop;
+
+    FakeExportProducer(IntPtr section, IntPtr eventHandle, IntPtr view, int width, int height)
+    {
+        _section = section;
+        _event = eventHandle;
+        _view = view;
+        _frame = new byte[64 + width * height * 4];
+        Width = width;
+        Height = height;
+    }
+
+    public int Width { get; }
+    public int Height { get; }
+
+    public static FakeExportProducer? TryCreate(int index, int width, int height)
+    {
+        LastError = 0;
+        IntPtr sec = CreateFileMappingW(new IntPtr(-1), IntPtr.Zero, PageReadWrite, 0,
+            (uint)(64 + width * height * 4), TestSecPrefix + index);
+        if (sec == IntPtr.Zero) { LastError = Marshal.GetLastWin32Error(); return null; }
+        int gle = Marshal.GetLastWin32Error();
+        if (gle == ErrorAlreadyExists) { LastError = gle; CloseHandle(sec); return null; }
+        IntPtr ev = CreateEventW(IntPtr.Zero, false, false, TestEventPrefix + index);
+        if (ev == IntPtr.Zero) { LastError = Marshal.GetLastWin32Error(); CloseHandle(sec); return null; }
+        IntPtr view = MapViewOfFile(sec, FileMapWrite, 0, 0, UIntPtr.Zero);
+        if (view == IntPtr.Zero) { LastError = Marshal.GetLastWin32Error(); CloseHandle(ev); CloseHandle(sec); return null; }
+        return new FakeExportProducer(sec, ev, view, width, height);
+    }
+
+    public void Start()
+    {
+        _thread = new Thread(Loop) { IsBackground = true, Name = "FakeExportProducer" };
+        _thread.Start();
+    }
+
+    void Loop()
+    {
+        int f = 0;
+        while (!_stop)
+        {
+            int t = f * 8;
+            // OBEX header (mirrors MttVDD ObexFrameHeader, little-endian).
+            Array.Clear(_frame, 0, 64);
+            BitConverter.GetBytes(ObexMagic).CopyTo(_frame, 0);
+            BitConverter.GetBytes((uint)1).CopyTo(_frame, 4);
+            BitConverter.GetBytes((uint)Width).CopyTo(_frame, 8);
+            BitConverter.GetBytes((uint)Height).CopyTo(_frame, 12);
+            BitConverter.GetBytes((uint)87).CopyTo(_frame, 16);           // B8G8R8A8_UNORM
+            BitConverter.GetBytes((uint)(Width * 4)).CopyTo(_frame, 20);  // stride
+            BitConverter.GetBytes((ulong)f).CopyTo(_frame, 24);
+            BitConverter.GetBytes((ulong)Environment.TickCount64).CopyTo(_frame, 32);
+            BitConverter.GetBytes((ulong)64).CopyTo(_frame, 40);
+            BitConverter.GetBytes((uint)(Width * Height * 4)).CopyTo(_frame, 48);
+            BitConverter.GetBytes((uint)0).CopyTo(_frame, 52);
+            // Payload: scrolling gradient + fast white sweep bar — motion stays
+            // obvious between JPEG-decoded frames.
+            int bar = (f * 16) % (Width + 96) - 48;
+            int o = 64;
+            for (int y = 0; y < Height; y++)
+                for (int x = 0; x < Width; x++)
+                {
+                    byte b = (byte)((x * 3 + t) & 0xFF);
+                    byte g = (byte)((y * 5 + t * 2) & 0xFF);
+                    byte r = (byte)((x + y * 2 + t * 3) & 0xFF);
+                    if (x >= bar && x < bar + 48) { b = 255; g = 255; r = 255; }
+                    _frame[o++] = b;
+                    _frame[o++] = g;
+                    _frame[o++] = r;
+                    _frame[o++] = 255;
+                }
+            Marshal.Copy(_frame, 0, _view, _frame.Length);
+            SetEvent(_event);
+            f++;
+            Thread.Sleep(40); // ~25 fps
+        }
+    }
+
+    public void Dispose()
+    {
+        _stop = true;
+        try { _thread?.Join(1000); } catch { }
+        UnmapViewOfFile(_view);
+        CloseHandle(_event);
+        CloseHandle(_section);
     }
 }

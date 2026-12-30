@@ -18,8 +18,12 @@ public sealed class FrameExportReader : IDisposable
 {
     public const int MaxInstances = 8;
     public const int HeaderSize = 64;                 // 56-byte OBEX header, zero-padded
-    const string SectionPrefix = @"Global\OpenBorders.FrameExport.";
-    const string EventPrefix = @"Global\OpenBorders.FrameExport.Ready.";
+    // Test hook: SelfTest step21 points these at session-local names, because
+    // a non-elevated process cannot create Global\ sections (err 5 —
+    // SeCreateGlobalPrivilege; probes: Global\ event creation is exempt).
+    // Production code never changes them.
+    internal static string SectionPrefix = @"Global\OpenBorders.FrameExport.";
+    internal static string EventPrefix = @"Global\OpenBorders.FrameExport.Ready.";
     const uint ObexMagic = 0x5845424F;                // 'O','B','E','X' little-endian
     const uint FmtBGRA8 = 87;                         // DXGI_FORMAT_B8G8R8A8_UNORM
     const uint FmtRGBA8 = 28;                         // DXGI_FORMAT_R8G8B8A8_UNORM
