@@ -151,12 +151,12 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
 | # | Milestone | Status |
 |---|---|---|
 | M1 | Toolchain: WDK 10.0.26100 + BuildTools + sample/OpenVAC/VDD sources local | **done** |
-| M2 | `IddSampleDriver` builds (NuGet package mode) + test-signs unmodified | **in progress** (restore running) |
-| M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | pending |
+| M2 | `IddSampleDriver` builds + test-signs unmodified | **in progress** — NuGet restore done (3 pkgs, 1.5 GB) but packages do NOT register the driver toolsets (no `WDK_NuGet` consumers exist — verified by grep); installing VS component `Component.Microsoft.Windows.DriverKit.BuildTools` via vs_installer |
+| M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | pending — needs LLVM clang-cl (portable ToolRoot) OR the MttVDD audio driver via the M2 toolchain fix |
 | M4 | Virtual monitor loads & appears in Display settings (test-signing on) | pending — needs reboot |
 | M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | pending |
 | M6 | `OpenBorders Cable` endpoints load; loopback test PASS | pending — needs reboot |
-| M7 | Grid-audio endpoint selection (host source / viewer sink) + self-test step | pending |
+| M7 | Grid-audio endpoint selection (host source / viewer sink) + self-test step | **done** (71e686e): `AudioEndpoints` + config fields + SetupForm combos + device-aware capture/playback; self-test **step19** green (19/19 ALL PASSED) |
 | M8 | Virtual screen served from swap-chain export (headless-host use case) | pending |
 | M9 | Mirror re-display mode; attestation signing (production) | future |
 
