@@ -117,12 +117,37 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
   cable render → assert PCM out of cable capture, mirrored of step 13's
   loopback trick), SKIPs gracefully when the driver isn't installed.
 
+## Build system survey (dev box findings)
+
+- **Toolchain**: VS 2022 BuildTools (MSVC 14.44) + WDK/SDK **10.0.26100**
+  installed. The standalone WDK does **not** register the `WindowsUserModeDriver10.0` /
+  `WindowsKernelModeDriver10.0` MSBuild platform toolsets into BuildTools
+  (MSB8020), so samples build in **NuGet package mode** instead:
+  `packages.config` → `Microsoft.Windows.WDK.x64 10.0.28000.3231` +
+  `Microsoft.Windows.SDK.CPP.x64`, wired by the repo's root
+  `Directory.Build.props`. `nuget.exe restore` + plain `msbuild` then works.
+- **VDD repo** (`VirtualDrivers/Virtual-Display-Driver`, MIT): both drivers are
+  MSBuild solutions using those same driver toolsets
+  (`MttVDD.vcxproj` = UserMode, audio `Main.vcxproj` = KernelMode), so the same
+  NuGet package unlock applies (props pointed at the restored `packages\` tree).
+  Audio driver = MikeTheTech virtual speaker + virtual microphone pair with
+  spatial sound / exclusive mode / volume; display driver = HDR/EDID/IddCx 1.11.
+- **OpenVAC** builds with its own `tools\build.ps1` (PS 5.1) using a *portable*
+  toolchain: `clang-cl` (LLVM — not installed on the dev box) + MSVC
+  `link.exe` (lld-link produces images the kernel loader rejects) + WDK/SDK
+  10.0.26100 trees + `signtool`/`Inf2Cat`/`InfVerif`/`stampinf` (all present in
+  Windows Kits). Kept as the audio **fallback/cross-check** — its 16-check
+  `OpenVACLoopbackTest.exe` is the best available loopback/isolation test rig.
+- **Decision**: primary path = MSBuild + NuGet WDK packages for both drivers
+  (one toolchain, one restore); fallback = OpenVAC portable toolchain
+  (requires `winget install LLVM.LLM` + assembling `-ToolRoot`).
+
 ## Milestones
 
 | # | Milestone | Status |
 |---|---|---|
-| M1 | Toolchain: WDK 10.0.26100 + BuildTools + sample/OpenVAC sources local | **in progress** (WDK installing) |
-| M2 | `IddSampleDriver` builds + test-signs unmodified | pending |
+| M1 | Toolchain: WDK 10.0.26100 + BuildTools + sample/OpenVAC/VDD sources local | **done** |
+| M2 | `IddSampleDriver` builds (NuGet package mode) + test-signs unmodified | **in progress** (restore running) |
 | M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | pending |
 | M4 | Virtual monitor loads & appears in Display settings (test-signing on) | pending — needs reboot |
 | M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | pending |
