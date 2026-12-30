@@ -90,9 +90,12 @@ public sealed class AgentServer : IDisposable
                 "agent token is not set - enable agent mode in Setup first");
 
         IPAddress bind = IPAddress.Any;
-        if (!string.IsNullOrWhiteSpace(_cfg.AgentBind) &&
-            !IPAddress.TryParse(_cfg.AgentBind.Trim(), out bind))
-            throw new InvalidOperationException($"AgentBind is not a valid IP: {_cfg.AgentBind}");
+        if (!string.IsNullOrWhiteSpace(_cfg.AgentBind))
+        {
+            if (!IPAddress.TryParse(_cfg.AgentBind.Trim(), out IPAddress? parsed) || parsed == null)
+                throw new InvalidOperationException($"AgentBind is not a valid IP: {_cfg.AgentBind}");
+            bind = parsed;
+        }
 
         _listener = new TcpListener(bind, _cfg.AgentPort <= 0 ? 0 : _cfg.AgentPort);
         _listener.Start();
