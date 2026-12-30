@@ -24,7 +24,8 @@ namespace OpenBorders.Net;
 ///   S→C ack:   len | Enc(monitor list JSON,         aad "ob-screen-ack")
 ///   C→S cmd:   len | Enc(cmd,                       aad "ob-screen-cmd")
 ///              cmd: 0=quit | 1=view + u32 monitorIndex | 2=stop
-///   S→C frame: len | Enc(jpeg,                      aad "ob-screen-frame")
+///   S→C frame: len | Enc([0]=keyframe [jpeg] | [1]=delta
+///        [u16 n]{[i16 x][i16 y][u16 w][u16 h][u32 len][jpeg]}, aad "ob-screen-frame")
 ///   C↔S ping:  len | Enc([u64 tickCount64],          aad "ob-screen-ping")
 ///              (viewer probes RTT at 1 Hz; the peer echoes the bytes verbatim)
 ///   C→S audio: cmd 8 = start output-audio stream | 9 = stop
@@ -33,8 +34,9 @@ namespace OpenBorders.Net;
 ///
 /// The encrypted hello is the auth gate: a peer without the grid key gets
 /// nothing — not even the monitor list. v1 scope: one capture task per
-/// viewer connection (dedupe is a later optimization), GDI CopyFromScreen
-/// at ~20 fps, JPEG quality 65, view-only (no input passthrough).
+/// shared per-monitor capture with tile-hash dedupe (skip unchanged frames,
+/// delta rects for partial change, keyframe for joins/full change), GDI
+/// CopyFromScreen at ~20 fps, JPEG quality 65, view-only (no input passthrough).
 /// </summary>
 public sealed class ScreenServer : IDisposable
 {
@@ -42,8 +44,8 @@ public sealed class ScreenServer : IDisposable
     public static int PortFor(int gridPort) => gridPort + 102;
 
     const byte ProtocolVer = 1;
-    const long JpegQuality = 65;
-    const int TargetFps = 20;
+    internal const long JpegQuality = 65;
+    internal const int TargetFps = 20;
     const int MaxCmdLen = 4096;
     const int MaxMsgLen = 8 * 1024 * 1024;            // general C→S message cap (covers file chunks)
     const int MaxFileChunkLen = 1024 * 1024;          // single file-drop chunk cap
@@ -61,7 +63,7 @@ public sealed class ScreenServer : IDisposable
     static readonly byte[] AadFileList = "ob-screen-filelist"u8.ToArray();
     const int FetchChunkSize = 256 * 1024; // fetched-file chunks mirror the drop relay
 
-    static readonly ImageCodecInfo JpegCodec =
+    internal static readonly ImageCodecInfo JpegCodec =
         ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
 
     readonly AppConfig _cfg;
@@ -69,6 +71,9 @@ public sealed class ScreenServer : IDisposable
     TcpListener? _listener;
     CancellationTokenSource? _cts;
     readonly List<TcpClient> _clients = new();
+    readonly Dictionary<int, MonitorCapture> _captures = new(); // monitorIndex → shared capture (perf pass)
+    readonly object _capturesLock = new();
+    int _connSeq; // per-connection viewer id
     readonly object _clientsLock = new();
 
     /// <summary>Optional log sink (Session wires this into the app log).</summary>
@@ -113,7 +118,8 @@ public sealed class ScreenServer : IDisposable
     void HandleClient(TcpClient tcp)
     {
         object sendLock = new();
-        CancellationTokenSource? capCts = null;
+        int connId = Interlocked.Increment(ref _connSeq);
+        int watching = -1; // monitorIndex this viewer is attached to (-1 = none)
         CancellationTokenSource? audioCts = null;
         object fetchSendLock = new();                  // one fetched file on the wire at a time
         TaskCompletionSource<bool>? fetchAckTcs = null; // viewer ack for the in-flight fetch
@@ -185,7 +191,7 @@ public sealed class ScreenServer : IDisposable
                 if (cmd.Length > MaxCmdLen) break;
                 byte kind = cmd[0];
                 if (kind == 0) break; // quit
-                if (kind == 2) { capCts?.Cancel(); capCts = null; continue; } // stop viewing
+                if (kind == 2) { if (watching >= 0) { Unwatch(connId); watching = -1; } continue; } // stop viewing
                 if (kind == 8) // start audio: stream this machine's output to the viewer
                 {
                     audioCts?.Cancel();
@@ -283,10 +289,12 @@ public sealed class ScreenServer : IDisposable
                 {
                     int mi = BitConverter.ToInt32(cmd, 1);
                     viewMonitor = mi;
-                    capCts?.Cancel();
-                    capCts = new CancellationTokenSource();
-                    CancellationToken inner = capCts.Token;
-                    _ = Task.Run(() => CaptureLoop(tcp, ns, mi, inner, sendLock));
+                    if (watching != mi) // shared capture registry: attach this viewer to mi
+                    {
+                        if (watching >= 0) Unwatch(connId);
+                        Watch(connId, mi, ns, sendLock);
+                        watching = mi;
+                    }
                 }
 
                 // ---- input passthrough (phase 2: click-to-control).
@@ -360,7 +368,7 @@ public sealed class ScreenServer : IDisposable
         catch { /* peer vanished / timed out / disposed — normal */ }
         finally
         {
-            capCts?.Cancel();
+            if (watching >= 0) Unwatch(connId);
             audioCts?.Cancel();
             // Stuck-key safety (same rule as mesh handoff): if this peer sent
             // input, release buttons/modifiers so a vanished viewer can't
@@ -371,43 +379,42 @@ public sealed class ScreenServer : IDisposable
         }
     }
 
-    void CaptureLoop(TcpClient tcp, NetworkStream ns, int monitorIndex, CancellationToken ct, object sendLock)
+    // ---- shared screen capture (perf pass): one capture loop per monitor,
+    // every viewer of that monitor rides the same encoded frames. ----
+
+    void Watch(int connId, int monitorIndex, NetworkStream ns, object sendLock)
     {
-        List<MonitorRect> mons = MonitorTopology.GetLocalMonitors();
-        if (monitorIndex < 0 || monitorIndex >= mons.Count) return;
-        MonitorRect m = mons[monitorIndex];
-        int w = Math.Max(16, m.Width), h = Math.Max(16, m.Height);
-        long frameMs = 1000 / TargetFps;
-
-        using Bitmap bmp = new(w, h, PixelFormat.Format24bppRgb);
-        using EncoderParameters ep = JpegParams();
-        Stopwatch sw = Stopwatch.StartNew();
-        while (!ct.IsCancellationRequested)
+        lock (_capturesLock)
         {
-            long t0 = sw.ElapsedMilliseconds;
-            try
+            if (!_captures.TryGetValue(monitorIndex, out MonitorCapture? cap))
             {
-                using (Graphics g = Graphics.FromImage(bmp))
-                    g.CopyFromScreen(m.Left, m.Top, 0, 0, bmp.Size);
-                byte[] jpeg;
-                using (MemoryStream ms = new())
-                {
-                    bmp.Save(ms, JpegCodec, ep);
-                    jpeg = ms.ToArray();
-                }
-                byte[] blob = _crypto.Encrypt(jpeg, AadFrame);
-                lock (sendLock)
-                {
-                    WriteLen(ns, blob.Length);
-                    ns.Write(blob, 0, blob.Length);
-                }
+                List<MonitorRect> mons = MonitorTopology.GetLocalMonitors();
+                if (monitorIndex < 0 || monitorIndex >= mons.Count) return;
+                cap = new MonitorCapture(monitorIndex, mons[monitorIndex]);
+                _captures[monitorIndex] = cap;
             }
-            catch { return; } // stream broke or capture failed — the viewer notices
+            MonitorCapture c = cap;
+            c.AddViewer(connId, payload =>
+            {
+                try { SendFrame(ns, sendLock, payload); }
+                catch { c.RemoveViewer(connId); } // stream died — drop this viewer
+            });
+        }
+    }
 
-            long elapsed = sw.ElapsedMilliseconds - t0;
-            int delay = (int)Math.Max(1, frameMs - elapsed);
-            try { Task.Delay(delay, ct).GetAwaiter().GetResult(); }
-            catch (OperationCanceledException) { return; }
+    void Unwatch(int connId)
+    {
+        lock (_capturesLock)
+            foreach (MonitorCapture cap in _captures.Values) cap.RemoveViewer(connId);
+    }
+
+    void SendFrame(NetworkStream ns, object sendLock, byte[] payload)
+    {
+        byte[] blob = _crypto.Encrypt(payload, AadFrame);
+        lock (sendLock)
+        {
+            WriteLen(ns, blob.Length);
+            ns.Write(blob, 0, blob.Length);
         }
     }
 
@@ -529,7 +536,7 @@ public sealed class ScreenServer : IDisposable
         buf[off + 1] = (byte)((s >> 8) & 255);
     }
 
-    static EncoderParameters JpegParams()
+    internal static EncoderParameters JpegParams()
     {
         EncoderParameters ep = new(1);
         ep.Param[0] = new EncoderParameter(Encoder.Quality, JpegQuality);
@@ -771,6 +778,12 @@ public sealed class ScreenServer : IDisposable
             foreach (TcpClient c in _clients)
                 try { c.Close(); } catch { }
             _clients.Clear();
+        }
+        lock (_capturesLock)
+        {
+            foreach (MonitorCapture cap in _captures.Values)
+                try { cap.Dispose(); } catch { }
+            _captures.Clear();
         }
     }
 }

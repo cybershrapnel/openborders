@@ -219,6 +219,7 @@ public sealed class ScreenViewForm : Form
         _frameCount = 0;
         _lastFpsCount = 0;
         cli.Frame += OnFrame;
+        cli.Delta += OnDelta;
         cli.AudioFormat += hdr => StartAudioPlayback(hdr); // recv thread — lock-guarded
         cli.AudioData += FeedAudio;                        // recv thread — lock-guarded
         cli.Closed += reason => SafeInvoke(() =>
@@ -562,6 +563,23 @@ public sealed class ScreenViewForm : Form
         catch { /* corrupt frame — skip it */ }
     }
 
+    /// <summary>Delta frame (perf pass): draw the dirty rects onto the
+    /// current canvas in place. Before the first keyframe there is nothing
+    /// to composite onto — drop it; the server always keyframes joiners.</summary>
+    void OnDelta(IReadOnlyList<(Rectangle Rect, byte[] Jpeg)> deltas)
+    {
+        try
+        {
+            lock (_frameLock)
+            {
+                if (_frame == null) return;
+                FrameCombiner.Apply(_frame, deltas);
+            }
+            Interlocked.Increment(ref _frameCount);
+        }
+        catch { /* corrupt delta — a later keyframe heals the canvas */ }
+    }
+
     void PaintTick(object? sender, EventArgs e)
     {
         if (_canvas.IsHandleCreated && !IsDisposed) _canvas.Invalidate();
@@ -598,29 +616,33 @@ public sealed class ScreenViewForm : Form
 
     void PaintCanvas(object? sender, PaintEventArgs e)
     {
-        Bitmap? bmp;
-        lock (_frameLock) bmp = _frame;
-        if (bmp == null) return;
-        Rectangle dst;
-        if (_fit)
+        // The canvas bitmap is mutated in place by delta frames (perf pass),
+        // so painting holds the frame lock: the paint sees an atomic state.
+        lock (_frameLock)
         {
-            float scale = Math.Min(
-                (float)_canvas.ClientSize.Width / bmp.Width,
-                (float)_canvas.ClientSize.Height / bmp.Height);
-            int w = Math.Max(1, (int)(bmp.Width * scale));
-            int h = Math.Max(1, (int)(bmp.Height * scale));
-            dst = new Rectangle((_canvas.ClientSize.Width - w) / 2, (_canvas.ClientSize.Height - h) / 2, w, h);
-            e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            Bitmap? bmp = _frame;
+            if (bmp == null) return;
+            Rectangle dst;
+            if (_fit)
+            {
+                float scale = Math.Min(
+                    (float)_canvas.ClientSize.Width / bmp.Width,
+                    (float)_canvas.ClientSize.Height / bmp.Height);
+                int w = Math.Max(1, (int)(bmp.Width * scale));
+                int h = Math.Max(1, (int)(bmp.Height * scale));
+                dst = new Rectangle((_canvas.ClientSize.Width - w) / 2, (_canvas.ClientSize.Height - h) / 2, w, h);
+                e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            }
+            else
+            {
+                dst = new Rectangle((_canvas.ClientSize.Width - bmp.Width) / 2,
+                                    (_canvas.ClientSize.Height - bmp.Height) / 2,
+                                    bmp.Width, bmp.Height);
+                e.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+            }
+            _lastDst = dst;
+            e.Graphics.DrawImage(bmp, dst);
         }
-        else
-        {
-            dst = new Rectangle((_canvas.ClientSize.Width - bmp.Width) / 2,
-                                (_canvas.ClientSize.Height - bmp.Height) / 2,
-                                bmp.Width, bmp.Height);
-            e.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
-        }
-        _lastDst = dst;
-        e.Graphics.DrawImage(bmp, dst);
     }
 
     protected override void Dispose(bool disposing)

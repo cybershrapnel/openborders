@@ -277,7 +277,8 @@ viewer (ScreenClient)                        host (ScreenServer)
   │                                                          │  decrypt fails ⇒ close;
   │ ◀──────── len | Enc(monitor list JSON, "ob-screen-ack") │  nothing leaks
   │ ── len | Enc([1=view][u32 monitorIdx], "ob-screen-cmd") ▶ │
-  │ ◀──────── len | Enc(jpeg, "ob-screen-frame") ─────────── │  ~20 fps, q65
+  │ ◀──────── len | Enc(keyframe|delta, "ob-screen-frame") ── │  ~20 fps, q65,
+  │              [0]=kf [jpeg] | [1]=delta [u16 n]{[i16 x][i16 y][u16 w][u16 h][u32 len][jpeg]} │  dirty-rect dedupe
   │ ── len | Enc([u64 tick], "ob-screen-ping") ─────────▶ │  1 Hz latency probe:
   │ ◀──────── len | Enc([u64 tick], "ob-screen-ping") ─── │  peer echoes verbatim (RTT ms)
   │ ── len | Enc([8=audio-start]|[9=audio-stop], cmd) ──▶ │
@@ -341,6 +342,15 @@ viewer (ScreenClient)                        host (ScreenServer)
   48 kHz). Same AES-GCM session, same grid-key auth — the encrypted
   sibling of VBAN (reverse-engineering notes: `docs/VBCABLE-RE.md`).
   Self-test step 13 plays a local tone and asserts the PCM arrives.
+- **Dirty-rect dedupe (perf):** the host runs ONE capture loop per monitor,
+  shared by every viewer watching it. Each frame is hashed in 64px tiles;
+  unchanged tiles are never re-encoded, so a static desktop costs a single
+  keyframe and then zero traffic. Partial changes go out as delta frames
+  (only the merged dirty rects, each a JPEG); viewer joins and >60%-area
+  changes get a full keyframe. Deltas are exact at tile granularity and
+  TCP+AEAD make loss/desync impossible, so a viewer's canvas stays
+  pixel-perfect with no refresh timer. Self-test step 15 covers the
+  differ, the combiner, and the capture decisions on synthetic frames.
 - **Remote file browser (pull side):** cmd `10` = list the share root
   (the drop folder) → JSON `[{n,s,t}]` under `ob-screen-filelist`; cmd
   `11`+name = fetch one file → the drop-relay Begin/chunks/End mirrored

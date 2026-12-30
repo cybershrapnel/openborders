@@ -21,6 +21,9 @@ public sealed class ScreenClient : IDisposable
 
     /// <summary>A decrypted JPEG frame arrived (receive thread).</summary>
     public event Action<byte[]>? Frame;
+    /// <summary>A delta frame arrived: dirty rects + their JPEGs (receive
+    /// thread). Apply on top of the last keyframe via FrameCombiner.</summary>
+    public event Action<IReadOnlyList<(Rectangle Rect, byte[] Jpeg)>>? Delta;
     /// <summary>Fatal stream problem: peer closed, auth failure, tamper.</summary>
     public event Action<string>? Closed;
 
@@ -371,11 +374,36 @@ public sealed class ScreenClient : IDisposable
                 byte[] blob = ReadExact(ns, len);
 
                 byte[]? frame = _crypto.Decrypt(blob, AadFrame);
-                if (frame != null)
+                if (frame != null && frame.Length >= 1)
                 {
                     FramesReceived++;
                     BytesReceived += frame.Length;
-                    Frame?.Invoke(frame);
+                    if (frame[0] == 0) // keyframe: [jpeg]
+                    {
+                        if (frame.Length > 1) Frame?.Invoke(frame[1..]);
+                    }
+                    else if (frame[0] == 1 && frame.Length >= 3) // delta: [u16 n]{rect+jpeg}
+                    {
+                        int n = frame[1] | (frame[2] << 8);
+                        if (n > 0 && n <= 64 && frame.Length >= 3 + n * 12)
+                        {
+                            var list = new List<(Rectangle, byte[])>(n);
+                            int off = 3;
+                            bool ok = true;
+                            for (int i = 0; i < n && ok; i++)
+                            {
+                                short x = (short)(frame[off] | (frame[off + 1] << 8));
+                                short y = (short)(frame[off + 2] | (frame[off + 3] << 8));
+                                int w = frame[off + 4] | (frame[off + 5] << 8);
+                                int h = frame[off + 6] | (frame[off + 7] << 8);
+                                int jl = BitConverter.ToInt32(frame, off + 8);
+                                if (jl <= 0 || off + 12 + jl > frame.Length) { ok = false; break; }
+                                list.Add((new Rectangle(x, y, w, h), frame.AsSpan(off + 12, jl).ToArray()));
+                                off += 12 + jl;
+                            }
+                            if (ok && list.Count > 0) Delta?.Invoke(list);
+                        }
+                    }
                     continue;
                 }
 

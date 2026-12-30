@@ -122,6 +122,14 @@ Dropped a file on one PC? Grab it from another. Same 100 MB cap, same
 name sanitizer — plus a path-containment check, so a fetch can never
 escape the share root.
 
+Streaming is **dirty-rect aware**: the host captures each monitor once —
+shared by every viewer watching it — hashes the frame in 64px tiles, and
+only sends what changed. A static desktop costs one keyframe and then
+**zero traffic**; a moving window sends just its dirty rects; deltas
+composite pixel-exact on the viewer (TCP + AES-GCM make loss impossible,
+so no refresh timer is needed). Fewer encodes, less bandwidth, cooler
+laptops — and N viewers on one monitor cost the host one capture, not N.
+
 True OS-level "extended display" (the peer showing up as a real monitor)
 needs an IddCx virtual-display driver — a separate project.
 
@@ -177,6 +185,7 @@ input hooks off, real message pump) and verifies the whole stack:
 | 12 | File-drop relay: byte-identical reassembly + SHA-256, name sanitizer (traversal/reserved names), collision suffixing |
 | 13 | Grid audio: host WASAPI loopback → normalized 16-bit stereo PCM → viewer (local tone guarantees signal on idle endpoints) |
 | 14 | Remote file browser: share-root listing, fetch byte-identity through SHA-256 + disk write, traversal refusal |
+| 15 | Screen perf: tile differ (skip static, exact dirty rects, merge), delta compositing (JPEG-tolerant inside the rect, byte-exact outside), capture skip→delta→keyframe decisions on synthetic frames |
 
 Steps 8–11 run **before** the mesh (pure logic + loopback UDP) and every
 test config writes to a temp dir — the self-test can never touch your real

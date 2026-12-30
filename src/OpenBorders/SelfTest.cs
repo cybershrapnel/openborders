@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
@@ -664,6 +666,8 @@ public static class SelfTest
                 List<string> step14 = new();
                 string shareDir = Path.Combine(Path.GetTempPath(), "openborders-selftest", "share14");
                 string localDir = Path.Combine(Path.GetTempPath(), "openborders-selftest", "pulled14");
+                try { Directory.Delete(shareDir, true); } catch { } // clean slate: stale files would collision-suffix and confuse the byte check
+                try { Directory.Delete(localDir, true); } catch { }
                 try { Directory.CreateDirectory(shareDir); Directory.CreateDirectory(localDir); } catch { }
                 byte[] payload = new byte[300_000];
                 System.Security.Cryptography.RandomNumberGenerator.Fill(payload);
@@ -722,6 +726,160 @@ public static class SelfTest
                 Console.WriteLine((step14.Count == 0 ? "PASS" : "FAIL") + "  step14: remote file browser (list share root -> fetch -> sha256 -> disk + traversal refusal)");
                 foreach (string s in step14) Console.WriteLine("      - " + s);
                 failures.AddRange(step14.Select(s => "step14: " + s));
+            }
+
+            // 15: screen perf pass — TileDiffer dirty rects, FrameCombiner
+            // compositing, and MonitorCapture's skip/delta/keyframe decisions,
+            // all on synthetic frames (deterministic, desktop-independent).
+            {
+                List<string> step15 = new();
+                try
+                {
+                    // --- TileDiffer: exact at tile granularity, adjacent tiles merge
+                    using Bitmap big = new(128, 128, PixelFormat.Format24bppRgb);
+                    using (Graphics g = Graphics.FromImage(big)) g.Clear(Color.Black);
+                    TileDiffer differ = new();
+                    Rectangle[] first = differ.Update(big);
+                    if (!(first.Length == 1 && first[0] == new Rectangle(0, 0, 128, 128)))
+                        step15.Add($"first update should be one full-frame rect, got [{string.Join(", ", first)}]");
+                    if (differ.Update(big).Length != 0) step15.Add("identical frame reported dirty");
+                    using (Graphics g = Graphics.FromImage(big)) g.FillRectangle(Brushes.White, 64, 0, 64, 64);
+                    Rectangle[] d1 = differ.Update(big);
+                    if (!(d1.Length == 1 && d1[0] == new Rectangle(64, 0, 64, 64)))
+                        step15.Add($"single-tile delta wrong: [{string.Join(", ", d1)}]");
+                    using (Graphics g = Graphics.FromImage(big))
+                    {
+                        g.FillRectangle(Brushes.White, 0, 64, 64, 64);
+                        g.FillRectangle(Brushes.White, 64, 64, 64, 64);
+                    }
+                    Rectangle[] d2 = differ.Update(big);
+                    if (!(d2.Length == 1 && d2[0] == new Rectangle(0, 64, 128, 64)))
+                        step15.Add($"adjacent dirty tiles should merge into one rect: [{string.Join(", ", d2)}]");
+
+                    // --- MonitorCapture: static screen -> exactly one keyframe,
+                    // then skips; a changed region -> one delta with the right rect.
+                    static double RegionMeanAbsDiff(Bitmap a, Bitmap b, Rectangle r)
+                    {
+                        int bpp = Image.GetPixelFormatSize(a.PixelFormat) / 8;
+                        long sum = 0, n = 0;
+                        BitmapData da = a.LockBits(r, ImageLockMode.ReadOnly, a.PixelFormat);
+                        BitmapData db = b.LockBits(r, ImageLockMode.ReadOnly, b.PixelFormat);
+                        try
+                        {
+                            for (int y = 0; y < r.Height; y++)
+                            {
+                                IntPtr pa = da.Scan0 + y * da.Stride;
+                                IntPtr pb = db.Scan0 + y * db.Stride;
+                                for (int x = 0; x < r.Width * bpp; x++)
+                                {
+                                    sum += Math.Abs(Marshal.ReadByte(pa, x) - Marshal.ReadByte(pb, x));
+                                    n++;
+                                }
+                            }
+                            return n == 0 ? 0 : (double)sum / n;
+                        }
+                        finally { a.UnlockBits(da); b.UnlockBits(db); }
+                    }
+
+                    static bool RegionEqual(Bitmap a, Bitmap b, Rectangle r)
+                    {
+                        int bpp = Image.GetPixelFormatSize(a.PixelFormat) / 8;
+                        int rowBytes = r.Width * bpp;
+                        BitmapData da = a.LockBits(r, ImageLockMode.ReadOnly, a.PixelFormat);
+                        BitmapData db = b.LockBits(r, ImageLockMode.ReadOnly, b.PixelFormat);
+                        try
+                        {
+                            for (int y = 0; y < r.Height; y++)
+                            {
+                                IntPtr pa = da.Scan0 + y * da.Stride;
+                                IntPtr pb = db.Scan0 + y * db.Stride;
+                                for (int i = 0; i < rowBytes; i++)
+                                    if (Marshal.ReadByte(pa, i) != Marshal.ReadByte(pb, i)) return false;
+                            }
+                            return true;
+                        }
+                        finally { a.UnlockBits(da); b.UnlockBits(db); }
+                    }
+
+                    int[] phase = { 0 };
+                    Bitmap Synth(int p)
+                    {
+                        Bitmap b = new(128, 128, PixelFormat.Format24bppRgb);
+                        using Graphics g = Graphics.FromImage(b);
+                        g.Clear(Color.Black);
+                        if (p >= 1) g.FillRectangle(Brushes.White, 0, 0, 64, 64);
+                        return b;
+                    }
+
+                    List<byte[]> payloads = new();
+                    object payLock = new();
+                    MonitorCapture cap = new(0, new MonitorRect(0, 0, 128, 128, true), () => Synth(phase[0]));
+                    cap.AddViewer(1, payload => { lock (payLock) payloads.Add(payload); });
+                    Thread.Sleep(450); // ~9 iterations at 20 fps, all static
+                    int staticCount;
+                    lock (payLock) staticCount = payloads.Count;
+                    if (staticCount != 1) step15.Add($"static screen should send exactly 1 keyframe, got {staticCount}");
+                    if (cap.FramesSkipped < 1) step15.Add($"static screen should skip frames, skipped={cap.FramesSkipped}");
+
+                    phase[0] = 1;
+                    Thread.Sleep(450);
+                    byte[]? delta = null;
+                    lock (payLock)
+                    {
+                        if (payloads.Count != 2) step15.Add($"expected keyframe+delta, got {payloads.Count} payloads");
+                        else if (payloads[0][0] != 0) step15.Add("first frame is not a keyframe");
+                        else if (payloads[1][0] != 1) step15.Add("second frame is not a delta");
+                        else delta = payloads[1];
+                    }
+                    if (delta != null)
+                    {
+                        int n = delta[1] | (delta[2] << 8);
+                        short dx = (short)(delta[3] | (delta[4] << 8));
+                        short dy = (short)(delta[5] | (delta[6] << 8));
+                        int dw = delta[7] | (delta[8] << 8);
+                        int dh = delta[9] | (delta[10] << 8);
+                        int jl = BitConverter.ToInt32(delta, 11);
+                        if (n != 1) step15.Add($"delta rect count {n} != 1");
+                        else if (dx != 0 || dy != 0 || dw != 64 || dh != 64)
+                            step15.Add($"delta rect ({dx},{dy},{dw},{dh}) != (0,0,64,64)");
+                        else if (jl <= 0 || delta.Length < 15 + jl) step15.Add("delta jpeg length inconsistent");
+                        else
+                        {
+                            // --- FrameCombiner: keyframe + delta composites to the
+                            // synthetic phase-1 frame (JPEG-tolerant inside the
+                            // changed region; the untouched region must be exact).
+                            byte[] kfJpeg = new byte[payloads[0].Length - 1];
+                            Buffer.BlockCopy(payloads[0], 1, kfJpeg, 0, kfJpeg.Length);
+                            using MemoryStream ms = new(kfJpeg);
+                            using Image img = Image.FromStream(ms);
+                            // Normalize to 24bpp: a JPEG-decoded Image copies as
+                            // GDI+'s native 32bpp, which would shift the byte-wise
+                            // comparison against the 24bpp Synth frames.
+                            Rectangle all = new(0, 0, img.Width, img.Height);
+                            using Bitmap src = new(img); // concrete copy: Clone(rect, format) is a Bitmap method
+                            using Bitmap canvas = (Bitmap)src.Clone(all, PixelFormat.Format24bppRgb);
+                            using Bitmap keyframe = (Bitmap)src.Clone(all, PixelFormat.Format24bppRgb); // independent copy: proves no bleed
+                            FrameCombiner.Apply(canvas, new List<(Rectangle, byte[])>
+                            {
+                                (new Rectangle(0, 0, 64, 64), delta.AsSpan(15, jl).ToArray()),
+                            });
+                            using Bitmap expect = Synth(1);
+                            double diff = RegionMeanAbsDiff(canvas, expect, new Rectangle(0, 0, 64, 64));
+                            if (diff > 16) step15.Add($"composited delta region differs from expected (mean abs {diff:0.#})");
+                            if (!RegionEqual(canvas, keyframe, new Rectangle(64, 0, 64, 64)))
+                                step15.Add("delta bled outside its rect");
+                        }
+                    }
+
+                    cap.RemoveViewer(1);
+                    Thread.Sleep(150);
+                    if (cap.ViewerCount != 0) step15.Add("RemoveViewer left viewers attached");
+                    cap.Dispose();
+                }
+                catch (Exception ex) { step15.Add("exception: " + ex.Message); }
+                Console.WriteLine((step15.Count == 0 ? "PASS" : "FAIL") + "  step15: screen perf (tile differ -> skip static, delta rects -> composite exact, no bleed)");
+                foreach (string s in step15) Console.WriteLine("      - " + s);
+                failures.AddRange(step15.Select(s => "step15: " + s));
             }
 
             sa.Start(installInputHooks: false);
