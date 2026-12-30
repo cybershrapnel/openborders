@@ -162,8 +162,8 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
 | # | Milestone | Status |
 |---|---|---|
 | M1 | Toolchain: WDK 10.0.26100 + BuildTools + sample/OpenVAC/VDD sources local | **done** |
-| M2 | `IddSampleDriver` builds + test-signs unmodified | **in progress** — NuGet restore done (3 pkgs, 1.5 GB) but packages do NOT register the driver toolsets (no `WDK_NuGet` consumers exist — verified by grep); installing VS component `Component.Microsoft.Windows.DriverKit.BuildTools` via vs_installer |
-| M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | pending — needs LLVM clang-cl (portable ToolRoot) OR the MttVDD audio driver via the M2 toolchain fix |
+| M2 | `IddSampleDriver` builds + test-signs unmodified | **done** (2026-12-30): VS component installed → artifacts `IddSampleDriver.dll` + `IddSampleApp.exe` + auto-catalog, `MSBUILD_EXIT=0`. Pitfalls fixed en route: NuGet-package props neutralized (package ships `Build.Tasks.18.0.dll`, targets want 17.0 under MSBuild17 → MSB4062; installed Kits 26100 has 17.0 ✓); toolsets land platform-scoped (`Platforms\x64\PlatformToolsets\…`, not top-level); Spectre libs absent → `-p:Driver_SpectreMitigation=false` (MSB8040) |
+| M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | **in progress** — VDD audio + HDR display building via the M2 toolchain (`build-vdd.cmd`); OpenVAC itself still needs LLVM clang-cl |
 | M4 | Virtual monitor loads & appears in Display settings (test-signing on) | pending — needs reboot |
 | M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | pending |
 | M6 | `OpenBorders Cable` endpoints load; loopback test PASS | pending — needs reboot |
