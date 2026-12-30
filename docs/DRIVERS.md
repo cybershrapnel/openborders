@@ -165,7 +165,7 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
 | M2 | `IddSampleDriver` builds + test-signs unmodified | **done** (2026-12-30): VS component installed → artifacts `IddSampleDriver.dll` + `IddSampleApp.exe` + auto-catalog, `MSBUILD_EXIT=0`. Pitfalls fixed en route: NuGet-package props neutralized (package ships `Build.Tasks.18.0.dll`, targets want 17.0 under MSBuild17 → MSB4062; installed Kits 26100 has 17.0 ✓); toolsets land platform-scoped (`Platforms\x64\PlatformToolsets\…`, not top-level); Spectre libs absent → `-p:Driver_SpectreMitigation=false` (MSB8040) |
 | M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | **done (via VDD)** — `VirtualAudioDriver.sys` (KMDF audio; package INF+cat) and `MttVDD.dll` (IddCx 1.11 HDR display) build clean (`AUDIO_EXIT=0` / `DISPLAY_EXIT=0`) and are signed with the staged cert (consistent Inf2Cat catalogs). Gaps fixed en route: WDF submodule init; ATL component (`Microsoft.VisualStudio.Component.VC.ATL`); package-28000 `um\iddcx\1.11` headers (vcxproj include patch); `-p:IDDCX_LIB_PATH=<pkg>\c\Lib\10.0.28000.0\um\x64\iddcx\1.11\` (Kits 26100 has no 1.11 libs). OpenVAC itself still needs LLVM clang-cl |
 | M4 | Virtual monitor loads & appears in Display settings (test-signing on) | pending — needs reboot |
-| M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | **design done** (§ M5 below); implementation next |
+| M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | **driver side done** (vdd branch `openborders-m5` @ 1155715, built + test-signed 2026-12-30); reader side next |
 | M6 | `OpenBorders Cable` endpoints load; loopback test PASS | pending — needs reboot |
 | M7 | Grid-audio endpoint selection (host source / viewer sink) + self-test step | **done** (71e686e): `AudioEndpoints` + config fields + SetupForm combos + device-aware capture/playback; self-test **step19** green (19/19 ALL PASSED) |
 | M8 | Virtual screen served from swap-chain export (headless-host use case) | pending — rides M5 |
@@ -214,3 +214,39 @@ render-adapter LUID); HDR formats (R10G10B10A2/scRGB) need a reader-side
 conversion decision (v1: accept BGRA8/RGBA8 only); driver restart races (reader
 re-opens on `ERROR_FILE_NOT_FOUND`, resets the event); multi-processor ordering
 (one section per processor, reader picks by index).
+
+### Driver-side implementation — DONE (2026-12-30)
+
+Landed in the vdd clone, branch `openborders-m5`, commit `1155715` (Driver.h +
+Driver.cpp + vdd_settings.xml; builds clean `DISPLAY_EXIT=0`, signed with the
+test cert — dll + regenerated catalog). What shipped:
+
+- `SwapChainProcessor` gained `InitExport / ExportFrame / EnsureExportSection /
+  CloseExportSection / CloseExport`; the frame loop taps the acquired
+  `dxgiSurface` right before the driver releases it.
+- Config gate `OpenBordersExportEnabled` (settings map → registry
+  `OPENBORDERSEXPORT` / xml `OpenBordersExport`); when **off** the loop pays
+  exactly one boolean test per frame — zero behavior change.
+- When **on**: forces the D3D11 swap-chain path (D3D12 readback deferred to v2),
+  copies each surface through a `D3D11_USAGE_STAGING` texture into
+  `Global\OpenBorders.FrameExport.<n>` (56-byte `OBEX` header at offset 0,
+  payload at 64), then signals `Global\OpenBorders.FrameExport.Ready.<n>`.
+  Throttled to ~60 fps via QPC interval. v1 accepts single-surface 2D
+  BGRA8/RGBA8 only; every failure path logs and degrades to "export disabled"
+  — the display itself is never broken by the export code.
+- Destructor closes event/section/staging; section is recreated lazily at the
+  first frame's real dimensions (and on geometry change).
+
+**Enablement (after driver install + reboot)** — either:
+
+- registry: `reg add HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver /v OPENBORDERSEXPORT /t REG_DWORD /d 1 /f`
+- or xml: `<OpenBordersExport>true</OpenBordersExport>` in `vdd_settings.xml`
+  next to the driver (shipped default: `false`)
+
+then restart the display adapter / reboot. The driver log gains
+"OpenBorders frame export ENABLED (instance)." when the gate is on.
+
+**Reader side (next)**: `Core/FrameExportReader.cs` in OpenBorders (open section
++ event by name, validate `OBEX` header, hand pixels to the capture pipeline →
+TileDiffer → existing `ob-screen-frame` stream) + a "Virtual monitors (beta)"
+card in SetupForm. That completes M8.
