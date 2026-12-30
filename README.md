@@ -5,16 +5,20 @@ keyboard and clipboard across multiple Windows PCs. Built from scratch in
 C#/.NET 10 after a full reverse-engineering teardown of the original MWB
 installation on this machine (see `docs/RE-FINDINGS.md`).
 
-**Status: working — v2 + virtual screens.** All self-test steps pass
+**Status: working — v2.1 (alpha).** All 18 self-test steps pass
 end-to-end (mesh + key-proof handshake, edge handoff, mouse/keyboard
 forwarding, clipboard sync, focus take-back, ALL mode, monitor-topology
-math, pairing crypto, LAN-pairing E2E, grid placement, and a live
-screen-streaming E2E on loopback). v2 added one-click LAN pairing (no more
-re-typing the key on every machine), one-click key rotation, and
-monitor-aware handoff landing; the UI was rebuilt since (dark matrix hub,
-free 5×3 grid placement, dark settings page); **virtual screens v1** streams
-a paired machine's monitor live over an encrypted sideband. Verified on this
-PC 2026-12-29.
+math, pairing crypto, LAN-pairing E2E, grid placement, live screen
+streaming, focus lock, warp zones, SAS/UAC plumbing). v2 added one-click
+LAN pairing (no more re-typing the key on every machine), one-click key
+rotation, and monitor-aware handoff landing; **virtual screens** stream a
+paired machine's monitor live over an encrypted sideband (view,
+click-to-control, file drop + pull, grid audio); v2.1 adds **focus lock**
+(pin keyboard+mouse to one PC grid-wide), **warp zones** (gated edge
+crossings with custom landing points), and remote **Ctrl+Alt+Del / UAC**
+through an optional helper service. Alpha builds live on this repo's
+**Releases** page (`OpenBorders.exe` + `OpenBorders.Svc.exe` — no .NET
+install needed).
 
 ```
  ┌────────────┐   mouse/keyboard/clipboard   ┌────────────┐
