@@ -73,6 +73,12 @@ sample **enumerates one monitor and drops every frame** — headless by design.
   on `.sys` + catalog sign for the INF package; machine needs
   `bcdedit /set testsigning on` + reboot. **Dev box Secure Boot is currently
   OFF** (`UEFFSecureBoot=0`), so test-signed loading is viable here.
+  **Staged (dev box)**: test cert created — `CN=OpenBorders Local Test Signing`,
+  thumbprint `77D4B0F91ABF8218B0611C180E91D33C8F007A15`; PFX + CER + generated
+  password file live in `driverlab\certs\` (outside the repo); `driverlab\
+  sign-driver.cmd` signs binaries + builds/signs the catalog (reads the password
+  file). Remaining user actions at install time: trust the CER (Root +
+  TrustedPublisher), `bcdedit /set testsigning on`, reboot.
 - **Production signing**: Microsoft attestation via Partner Center Hardware
   Developer program (paid EV cert) — the only path that loads with Secure Boot
   ON on user machines. Documented, not yet undertaken (costs money).
