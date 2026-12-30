@@ -1360,6 +1360,116 @@ public static class SelfTest
                     failures.AddRange(step21.Select(s => "step21: " + s));
                 }
             }
+
+            // ---- step22: agent-mode endpoint — the in-process AgentServer
+            // answers the JSON-lines protocol over loopback TCP: auth
+            // (reject + accept), ping, list_monitors, capture (real PNG,
+            // downscaled), shell echo, unknown-method rejection, and the
+            // audit log (populated, and NEVER containing the raw token).
+            // Input methods (click/type/key) are deliberately not fired here
+            // — injection is covered by step11 and verified live via obctl.
+            {
+                List<string> step22 = new();
+                string testToken = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                string auditPath = System.IO.Path.Combine(
+                    System.IO.Path.GetTempPath(), "ob-agent-audit-" + Guid.NewGuid().ToString("N") + ".log");
+                AppConfig agentCfg = new()
+                {
+                    MachineId = 22,
+                    MachineName = "SELFTEST-AGENT",
+                    Port = 15499,
+                    Key = Guid.NewGuid().ToString("N"),
+                    AgentModeEnabled = true,
+                    AgentPort = 0, // ephemeral; real port read back from ListenPort
+                    AgentToken = testToken,
+                };
+                AgentServer? agent = null;
+                try
+                {
+                    agent = new AgentServer(agentCfg) { AuditPathOverride = auditPath };
+                    agent.Start();
+                    int port = agent.ListenPort;
+                    if (port <= 0) step22.Add("server did not pick a listen port");
+                    else
+                    {
+                        // 1. wrong token -> auth failed (and the peer may hang
+                        // up immediately; the helper tolerates that).
+                        (string a1, _) = AgentAuthedCall(port, testToken + "x",
+                            "{\"id\":1,\"method\":\"ping\",\"args\":{}}");
+                        if (!a1.Contains("\"ok\":false") || !a1.Contains("auth failed"))
+                            step22.Add("wrong token was not rejected: " + a1);
+
+                        // 2. auth accept carries machine info.
+                        (string a2, string r2) = AgentAuthedCall(port, testToken,
+                            "{\"id\":2,\"method\":\"ping\",\"args\":{}}");
+                        if (!a2.Contains("\"ok\":true")) step22.Add("auth failed with correct token: " + a2);
+                        else if (!a2.Contains("SELFTEST-AGENT")) step22.Add("auth response lacks machine name: " + a2);
+
+                        // 3. ping result.
+                        if (!r2.Contains("\"ok\":true") || !r2.Contains("ob-agent/1"))
+                            step22.Add("ping result wrong: " + r2);
+
+                        // 4. list_monitors.
+                        (_, string r4) = AgentAuthedCall(port, testToken,
+                            "{\"id\":4,\"method\":\"list_monitors\",\"args\":{}}");
+                        if (!r4.Contains("\"ok\":true") || !r4.Contains("\"width\""))
+                            step22.Add("list_monitors wrong: " + r4);
+
+                        // 5. capture -> real PNG, downscaled to <= 160 px.
+                        (_, string r5) = AgentAuthedCall(port, testToken,
+                            "{\"id\":5,\"method\":\"capture\",\"args\":{\"monitor\":0,\"max_width\":160}}");
+                        try
+                        {
+                            System.Text.Json.Nodes.JsonNode? n5 = System.Text.Json.Nodes.JsonNode.Parse(r5);
+                            string? b64 = n5?["result"]?["png_b64"]?.GetValue<string>();
+                            int? w5 = n5?["result"]?["width"]?.GetValue<int>();
+                            if (b64 == null)
+                                step22.Add("capture returned no png_b64: " + r5.Substring(0, Math.Min(160, r5.Length)));
+                            else
+                            {
+                                byte[] png = Convert.FromBase64String(b64);
+                                if (png.Length < 8 || png[0] != 0x89 || png[1] != 'P' || png[2] != 'N' || png[3] != 'G')
+                                    step22.Add("capture payload is not a PNG");
+                                else if (w5 is null || w5 <= 0 || w5 > 160)
+                                    step22.Add($"capture width {w5} not within 1..160");
+                            }
+                        }
+                        catch (Exception ex) { step22.Add("capture parse failed: " + ex.Message); }
+
+                        // 6. shell echo.
+                        (_, string r6) = AgentAuthedCall(port, testToken,
+                            "{\"id\":6,\"method\":\"shell\",\"args\":{\"command\":\"echo obagent22\",\"timeout_ms\":10000}}");
+                        if (!r6.Contains("\"exit_code\":0") || !r6.Contains("obagent22"))
+                            step22.Add("shell echo wrong: " + r6.Substring(0, Math.Min(200, r6.Length)));
+
+                        // 7. unknown method rejected.
+                        (_, string r7) = AgentAuthedCall(port, testToken,
+                            "{\"id\":7,\"method\":\"nope\",\"args\":{}}");
+                        if (!r7.Contains("\"ok\":false") || !r7.Contains("unknown method"))
+                            step22.Add("unknown method not rejected: " + r7);
+
+                        // 8. audit log: exists, populated, token NEVER in it.
+                        if (!System.IO.File.Exists(auditPath)) step22.Add("audit log was not created");
+                        else
+                        {
+                            string audit = System.IO.File.ReadAllText(auditPath);
+                            if (!audit.Contains("ping") || !audit.Contains("shell") || !audit.Contains("auth"))
+                                step22.Add("audit log missing expected entries");
+                            if (audit.Contains(testToken)) step22.Add("audit log LEAKED the raw agent token");
+                        }
+                    }
+                }
+                catch (Exception ex) { step22.Add("exception: " + ex.Message); }
+                finally
+                {
+                    agent?.Dispose();
+                    try { if (System.IO.File.Exists(auditPath)) System.IO.File.Delete(auditPath); } catch { }
+                }
+                Console.WriteLine((step22.Count == 0 ? "PASS" : "FAIL")
+                    + "  step22: agent-mode endpoint (auth, ping, monitors, capture PNG, shell, audit log)");
+                foreach (string s in step22) Console.WriteLine("      - " + s);
+                failures.AddRange(step22.Select(s => "step22: " + s));
+            }
         }
         catch (Exception ex)
         {
@@ -1382,6 +1492,29 @@ public static class SelfTest
         Console.WriteLine("SELF-TEST: FAILURES:");
         foreach (string f in failures) Console.WriteLine("  - " + f);
         return 1;
+    }
+
+    /// <summary>step22 helper: one authed agent call over loopback TCP.
+    /// Returns (authResponse, callResponse) as raw JSON lines; a peer that
+    /// hangs up after a failed auth yields an empty call response.</summary>
+    private static (string, string) AgentAuthedCall(int port, string token, string callLine)
+    {
+        System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient();
+        c.Connect(System.Net.IPAddress.Loopback, port);
+        c.ReceiveTimeout = 15000;
+        System.IO.Stream s = c.GetStream();
+        using System.IO.StreamWriter w = new(s, System.Text.Encoding.UTF8) { AutoFlush = true };
+        using System.IO.StreamReader r = new(s, System.Text.Encoding.UTF8);
+        w.WriteLine("{\"method\":\"auth\",\"token\":\"" + token + "\"}");
+        string authResp = r.ReadLine() ?? "";
+        string callResp = "";
+        try
+        {
+            w.WriteLine(callLine);
+            callResp = r.ReadLine() ?? "";
+        }
+        catch { /* server closed after auth failure - expected for the reject test */ }
+        return (authResp, callResp);
     }
 
     private static AppConfig MakeConfig(uint id, string name, int port, uint neighborId, string neighborName, int neighborPort, NeighborSide side)

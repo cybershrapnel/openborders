@@ -44,7 +44,7 @@ public sealed class SetupForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(560, 1284);
+        ClientSize = new Size(560, 1446);
         AutoScroll = true; // short working area => scroll instead of hiding buttons
 
         BuildUi(cfg);
@@ -431,26 +431,95 @@ public sealed class SetupForm : Form
         card4.Controls.Add(_lblVirtualStatus);
         ProbeVirtualMonitors();
 
+        // ---- card 6: agent mode (debug) — token-auth control endpoint ----
+        Panel card5 = Theme.CardPanel();
+        card5.Location = new Point(24, 1188);
+        card5.Size = new Size(512, 150);
+        Controls.Add(card5);
+
+        card5.Controls.Add(Theme.SectionTitle("Agent mode (debug)"));
+        ((Label)card5.Controls[0]).Location = new Point(16, 12);
+
+        _chkAgent = new CheckBox
+        {
+            Text = "Allow AI agent / obctl control of this PC (token auth, audit-logged)",
+            ForeColor = Theme.Fg,
+            BackColor = Theme.Card,
+            Font = new Font("Segoe UI", 9f),
+            AutoSize = true,
+            Location = new Point(16, 40),
+            Checked = cfg.AgentModeEnabled,
+            UseMnemonic = false,
+        };
+        card5.Controls.Add(_chkAgent);
+
+        card5.Controls.Add(Theme.FieldLabel("Token"));
+        ((Label)card5.Controls[2]).Location = new Point(16, 66);
+        _txtAgentToken = new TextBox
+        {
+            Location = new Point(70, 63),
+            Size = new Size(330, 23),
+            Text = cfg.AgentToken,
+            Font = new Font("Consolas", 8.5f),
+        };
+        card5.Controls.Add(_txtAgentToken);
+        Button btnNewToken = Theme.FlatButton("New");
+        btnNewToken.Location = new Point(408, 62);
+        btnNewToken.Size = new Size(60, 25);
+        btnNewToken.Click += (_, _) =>
+            _txtAgentToken.Text = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+        card5.Controls.Add(btnNewToken);
+
+        card5.Controls.Add(Theme.FieldLabel("Port"));
+        ((Label)card5.Controls[5]).Location = new Point(16, 96);
+        _numAgentPort = new NumericUpDown
+        {
+            Location = new Point(70, 93),
+            Size = new Size(90, 23),
+            Minimum = 1,
+            Maximum = 65535,
+            Value = Math.Clamp(cfg.AgentPort <= 0 ? 15411 : cfg.AgentPort, 1, 65535),
+        };
+        card5.Controls.Add(_numAgentPort);
+
+        card5.Controls.Add(Theme.FieldLabel("Bind IP (optional)"));
+        ((Label)card5.Controls[7]).Location = new Point(180, 96);
+        _txtAgentBind = new TextBox
+        {
+            Location = new Point(300, 93),
+            Size = new Size(168, 23),
+            Text = cfg.AgentBind ?? "",
+        };
+        card5.Controls.Add(_txtAgentBind);
+
+        _lblAgentStatus = Theme.HintLabel(
+            cfg.AgentModeEnabled
+                ? "Endpoint starts with the session after Save. Audit log: agent-audit.log beside config.json."
+                : "Off. Enabling exposes screen/input/shell control on the LAN to token holders - keep the token secret.");
+        _lblAgentStatus.Location = new Point(16, 124);
+        _lblAgentStatus.Size = new Size(480, 20);
+        card5.Controls.Add(_lblAgentStatus);
+
         // ---- error + action buttons ----
         _lblError = new Label
         {
             AutoSize = true,
             ForeColor = Theme.RedSoft,
             Font = new Font("Segoe UI", 8.5f),
-            Location = new Point(24, 1188),
+            Location = new Point(24, 1350),
             MaximumSize = new Size(512, 0),
             UseMnemonic = false,
         };
         Controls.Add(_lblError);
 
         Button btnCancel = Theme.FlatButton("Run in tray");
-        btnCancel.Location = new Point(272, 1232);
+        btnCancel.Location = new Point(272, 1394);
         btnCancel.Size = new Size(120, 34);
         btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
 
         Button btnSave = Theme.AccentButton("Save && connect");
-        btnSave.Location = new Point(400, 1232);
+        btnSave.Location = new Point(400, 1394);
         btnSave.Size = new Size(136, 34);
         btnSave.Click += (_, _) => TrySave();
         Controls.Add(btnSave);
@@ -578,6 +647,11 @@ public sealed class SetupForm : Form
 
     CheckBox _chkVirtualMon = null!;
     Label _lblVirtualStatus = null!;
+    CheckBox _chkAgent = null!;
+    TextBox _txtAgentToken = null!;
+    TextBox _txtAgentBind = null!;
+    NumericUpDown _numAgentPort = null!;
+    Label _lblAgentStatus = null!;
 
     /// <summary>One-shot probe: how many MttVDD export instances are live
     /// (shown on the virtual-monitors card).</summary>
@@ -601,6 +675,11 @@ public sealed class SetupForm : Form
     private void TrySave()
     {
         _lblError.Text = "";
+        // Agent token: generate on first enable so the endpoint is never
+        // auth-open (AgentServer also fails closed on an empty token).
+        string agentToken = _txtAgentToken.Text.Trim();
+        if (_chkAgent.Checked && agentToken.Length == 0)
+            agentToken = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
         AppConfig candidate = new()
         {
             MachineId = (uint)_numId.Value,
@@ -611,6 +690,10 @@ public sealed class SetupForm : Form
             AudioCaptureEndpointId = SelectedEndpointId(_audioCaptureIds, _cmbAudioCapture),
             AudioPlaybackEndpointId = SelectedEndpointId(_audioPlaybackIds, _cmbAudioPlayback),
             VirtualMonitorsEnabled = _chkVirtualMon.Checked,
+            AgentModeEnabled = _chkAgent.Checked,
+            AgentPort = (int)_numAgentPort.Value,
+            AgentToken = agentToken,
+            AgentBind = string.IsNullOrWhiteSpace(_txtAgentBind.Text) ? null : _txtAgentBind.Text.Trim(),
             FileDropDir = string.IsNullOrWhiteSpace(_txtDropDir.Text) ? null : _txtDropDir.Text.Trim(),
             FirstRun = false,
         };
@@ -627,6 +710,10 @@ public sealed class SetupForm : Form
             problems.Add("This PC needs a name.");
         if (problems.Count == 0 && candidate.Key.Trim().Length == 0)
             problems.Add("The grid key is empty — every machine must share the same key.");
+        if (problems.Count == 0 && _chkAgent.Checked &&
+            !string.IsNullOrWhiteSpace(_txtAgentBind.Text) &&
+            !System.Net.IPAddress.TryParse(_txtAgentBind.Text.Trim(), out _))
+            problems.Add("Agent bind IP is not a valid address (or leave it empty).");
         if (problems.Count > 0)
         {
             _lblError.Text = string.Join(Environment.NewLine, problems);

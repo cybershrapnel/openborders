@@ -98,6 +98,17 @@ public sealed class AppConfig
     /// Null/empty =&gt; %USERPROFILE%\Downloads\OpenBorders. Additive field:
     /// older configs simply omit it (WhenWritingNull).</summary>
     public string? FileDropDir { get; set; }
+    /// <summary>Agent mode (debug): token-authenticated TCP control endpoint
+    /// (docs/AGENT_MODE.md) so an AI agent / obctl can operate this machine.
+    /// OFF by default; every call is audit-logged to agent-audit.log.</summary>
+    public bool AgentModeEnabled { get; set; } = false;
+    /// <summary>Agent endpoint TCP port. 0 = ephemeral (tests only).</summary>
+    public int AgentPort { get; set; } = 15411;
+    /// <summary>Shared token for agent auth. Generated on first enable in Setup.</summary>
+    public string AgentToken { get; set; } = "";
+    /// <summary>Optional: restrict the agent endpoint bind to this local IP
+    /// (empty = all interfaces). Debug feature - keep the token secret.</summary>
+    public string? AgentBind { get; set; }
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 

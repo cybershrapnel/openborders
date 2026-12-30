@@ -5,7 +5,7 @@ keyboard and clipboard across multiple Windows PCs. Built from scratch in
 C#/.NET 10 after a full reverse-engineering teardown of the original MWB
 installation on this machine (see `docs/RE-FINDINGS.md`).
 
-**Status: working — v2.1 (alpha).** All 18 self-test steps pass
+**Status: working — v2.1 (alpha).** All 22 self-test steps pass
 end-to-end (mesh + key-proof handshake, edge handoff, mouse/keyboard
 forwarding, clipboard sync, focus take-back, ALL mode, monitor-topology
 math, pairing crypto, LAN-pairing E2E, grid placement, live screen
@@ -187,6 +187,31 @@ apps can run side by side during the transition.
 > That works (hooks chain), but two apps fighting over edge handoffs will be
 > confusing. Run one grid at a time.
 
+### Agent mode (debug) — drive machines with agentic calls
+
+OpenBorders can also be the **body** for an AI agent: every machine can run
+a small token-authenticated control endpoint ("agent mode") that exposes
+screen capture, input injection, and shell commands as JSON calls. One
+orchestrator (human or AI) drives many boxes — a multi-machine, agentic take
+on the Skydive/freefall idea, with OpenBorders as the network layer.
+
+- **Off by default.** Enable in Setup → "Agent mode (debug)"; a token is
+  generated on first enable. Every call is audit-logged to
+  `%APPDATA%\OpenBorders\agent-audit.log` (the raw token never is).
+- **Talk to it** with `tools/obctl.ps1`:
+
+```powershell
+$env:OB_AGENT_TOKEN = "<token from the Setup card>"
+.\tools\obctl.ps1 -Server 192.168.7.50 ping
+.\tools\obctl.ps1 -Server 192.168.7.50 capture -ArgsJson '{"monitor":0}' -OutPng shot.png
+.\tools\obctl.ps1 -Server 192.168.7.50 shell -ArgsJson '{"command":"whoami"}'
+```
+
+- Full protocol + method table + security notes: `docs/AGENT_MODE.md`.
+- **Treat the token like a password**: it grants screen/input/shell control
+  to anyone who holds it. LAN-only, trusted networks, rotate with "New",
+  disable when not in use.
+
 ## Build from source
 
 SDK: the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on
@@ -236,6 +261,9 @@ input hooks off, real message pump) and verifies the whole stack:
 | 17 | Warp zones: per-side band gating (along-edge %), landing modes (mirror/center/custom), config JSON round-trip |
 | 18 | SAS/UAC plumbing: secure-desktop probe, viewer CAD button → cmd 12 → host relay, helper-service listener graceful when absent |
 | 19 | Grid-audio endpoint wiring: render-endpoint enumeration, persisted id round-trip, live device resolve — the virtual-cable hook |
+| 20 | Frame-export OBEX parse + channel conversion (both formats, pixel-exact) + garbage-header rejection |
+| 21 | Frame-export E2E with NO driver: fake producer → FrameExportReader → ScreenServer → viewer (monitor list, dimensions, motion, view-only guard) |
+| 22 | Agent-mode endpoint: auth reject/accept, ping, list_monitors, real PNG capture, shell echo, unknown-method refusal, audit-log hygiene (token never logged) |
 
 Steps 8–11 run **before** the mesh (pure logic + loopback UDP) and every
 test config writes to a temp dir — the self-test can never touch your real
@@ -252,12 +280,16 @@ dependency, ALL-mode peer lockout, stuck key-UP events in ALL mode). See
 openborders/
 ├── OpenBorders.exe              # ready-to-run self-contained build (win-x64)
 ├── OpenBorders.Svc.exe          # OPTIONAL SAS/UAC helper service — deploy next to OpenBorders.exe
+├── tools/
+│   └── obctl.ps1                # agent-mode control CLI (the agentic-calls interface)
 ├── README.md                    # this file
 ├── docs/
 │   ├── ARCHITECTURE.md          # components, threading, focus state machine
 │   ├── PROTOCOL.md              # wire format, crypto, packet table
 │   ├── RE-FINDINGS.md           # what we learned reverse-engineering MWB
-│   └── MODDING.md               # how to change things safely
+│   ├── MODDING.md               # how to change things safely
+│   ├── AGENT_MODE.md            # agent-mode (debug) protocol + security model
+│   └── DRIVERS.md               # driver program status (M1–M8) + M5 frame export
 ├── re/
 │   └── decompiled/              # ILSpy output of the real MWB (reference only)
 │       ├── mwb-main/            #   MouseWithoutBorders.exe (~18.9k lines C#)
@@ -267,10 +299,10 @@ openborders/
 └── src/OpenBorders/
     ├── OpenBorders.csproj       # net10.0-windows, WinForms, x64
     ├── Program.cs               # entry: --selftest | tray app | first-run wizard | firewall rules
-    ├── SelfTest.cs              # two-session end-to-end test + steps 8-18
+    ├── SelfTest.cs              # two-session end-to-end test (22 steps)
     ├── Protocol/                # PacketType, Packet (24B header, v2 types 17-20), CryptoSession (AES-GCM)
     ├── Net/                     # PeerLink (one TCP peer), Mesh (listener + dialing), ScreenServer + ScreenClient (virtual-screens sideband)
-    ├── Core/                    # Session (the brain), AppConfig (JSON config), ClipboardSync, PairingManager (LAN pairing + key wrap), WarpZone (edge bands), SasClient (helper-service client)
+    ├── Core/                    # Session (the brain), AppConfig (JSON config), ClipboardSync, PairingManager (LAN pairing + key wrap), WarpZone (edge bands), SasClient (helper-service client), AgentServer (agent-mode control endpoint), FrameExportReader (M5 frame export)
     ├── Input/                   # Native (SendInput/Win32), Injector, InputHooks (LL hooks), MonitorTopology (v2 layouts + landing)
     └── Ui/                      # MatrixPanel (5×3 grid hub), SetupForm (dark settings), ScreenViewForm (virtual screens), TrayApp, PairHostForm + PairJoinForm, Theme
 ```

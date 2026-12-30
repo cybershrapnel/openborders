@@ -67,10 +67,12 @@ public sealed class Session : IInputSink
     private List<MonitorRect> _myMonitors = new();                 // my layout, wire order
     private readonly Dictionary<uint, List<MonitorRect>> _peerTopology = new(); // peer id -> their published layout
     private ScreenServer? _screenServer; // virtual-screens sideband (grid port + 102)
+    private AgentServer? _agentServer; // agent-mode control endpoint (Setup "Agent mode" toggle)
 
     /// <summary>The sideband server — null until Start(). TrayApp hooks its
     /// StatusMessage for file-drop tray balloons.</summary>
     public ScreenServer? ScreenServer => _screenServer;
+    public AgentServer? Agent => _agentServer;
 
     // ---- movement tracking ----
     private int _lastForwardX = -1, _lastForwardY = -1;   // driven-mode delta base
@@ -120,6 +122,18 @@ public sealed class Session : IInputSink
         try { _screenServer.Start(); }
         catch (Exception ex) { Log($"screen server failed to start: {ex.Message}"); }
 
+        // Agent mode (debug): token-authenticated TCP control endpoint so an
+        // AI agent / obctl can operate this machine. Config saves tear the
+        // session down and rebuild it (TrayApp), so the Setup toggle takes
+        // effect here with no extra wiring.
+        if (_cfg.AgentModeEnabled)
+        {
+            _agentServer = new AgentServer(_cfg);
+            _agentServer.StatusMessage += msg => Log(msg);
+            try { _agentServer.Start(); }
+            catch (Exception ex) { Log($"agent server failed to start: {ex.Message}"); _agentServer = null; }
+        }
+
         if (installInputHooks)
             InputHooks.Install(this);
 
@@ -142,6 +156,8 @@ public sealed class Session : IInputSink
         try { _mesh?.Dispose(); } catch { }
         try { _screenServer?.Dispose(); } catch { }
         _screenServer = null;
+        try { _agentServer?.Dispose(); } catch { }
+        _agentServer = null;
     }
 
     /// <summary>A viewer asked this machine to raise Ctrl+Alt+Del. SendSAS is
