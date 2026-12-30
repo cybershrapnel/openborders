@@ -74,6 +74,7 @@ public sealed class ScreenServer : IDisposable
     readonly List<TcpClient> _clients = new();
     readonly Dictionary<int, MonitorCapture> _captures = new(); // monitorIndex → shared capture (perf pass)
     readonly object _capturesLock = new();
+    readonly FrameExportReader _exportReader = new(); // M5: MttVDD frame-export virtual monitors
     int _connSeq; // per-connection viewer id
     readonly object _clientsLock = new();
 
@@ -183,7 +184,7 @@ public sealed class ScreenServer : IDisposable
             uint peerId = BitConverter.ToUInt32(hello, 1);
 
             // ---- ack: our monitor list (encrypted).
-            List<MonitorRect> mons = MonitorTopology.GetLocalMonitors();
+            List<MonitorRect> mons = EffectiveMonitors(out int physCount);
             var payload = mons.Select((m, i) => new
             {
                 index = i, left = m.Left, top = m.Top,
@@ -350,6 +351,7 @@ public sealed class ScreenServer : IDisposable
                 if (kind >= 3 && kind <= 6)
                 {
                     if (viewMonitor < 0 || viewMonitor >= mons.Count) continue; // no active view: ignore
+                    if (viewMonitor >= physCount) continue; // virtual monitor: view-only in v1 (input would hit the real desktop)
                     gotInput = true;
                     MonitorRect target = mons[viewMonitor];
                     switch (kind)
@@ -421,15 +423,56 @@ public sealed class ScreenServer : IDisposable
     // ---- shared screen capture (perf pass): one capture loop per monitor,
     // every viewer of that monitor rides the same encoded frames. ----
 
+    /// <summary>Physical monitors plus — when enabled and frames are being
+    /// exported — the MttVDD virtual monitors (M5), which always sort last.
+    /// physicalCount tells callers where the virtual range starts (input
+    /// gating, capture routing).</summary>
+    List<MonitorRect> EffectiveMonitors(out int physicalCount)
+    {
+        List<MonitorRect> phys = MonitorTopology.GetLocalMonitors();
+        physicalCount = phys.Count;
+        if (!_cfg.VirtualMonitorsEnabled) return phys;
+        try
+        {
+            _exportReader.EnsureStarted();
+            List<(int Index, int Width, int Height, long Frames)> virts = _exportReader.DetectedMonitors();
+            if (virts.Count == 0) return phys;
+            List<MonitorRect> all = new(phys);
+            foreach (var v in virts)
+                all.Add(new MonitorRect(0, 0, v.Width, v.Height, false));
+            return all;
+        }
+        catch
+        {
+            return phys; // reader failures must never break the screen path
+        }
+    }
+
     void Watch(int connId, int monitorIndex, NetworkStream ns, object sendLock)
     {
         lock (_capturesLock)
         {
             if (!_captures.TryGetValue(monitorIndex, out MonitorCapture? cap))
             {
-                List<MonitorRect> mons = MonitorTopology.GetLocalMonitors();
-                if (monitorIndex < 0 || monitorIndex >= mons.Count) return;
-                cap = new MonitorCapture(monitorIndex, mons[monitorIndex]);
+                List<MonitorRect> phys = MonitorTopology.GetLocalMonitors();
+                if (monitorIndex < 0) return;
+                if (monitorIndex < phys.Count)
+                {
+                    cap = new MonitorCapture(monitorIndex, phys[monitorIndex]);
+                }
+                else
+                {
+                    // Virtual monitor (M5 frame export): indices >= physical count.
+                    if (!_cfg.VirtualMonitorsEnabled) return;
+                    _exportReader.EnsureStarted();
+                    List<(int Index, int Width, int Height, long Frames)> virts = _exportReader.DetectedMonitors();
+                    int pos = monitorIndex - phys.Count;
+                    if (pos < 0 || pos >= virts.Count) return;
+                    int exportIndex = virts[pos].Index;
+                    Func<Bitmap> grab = () => _exportReader.GrabLatest(exportIndex)
+                        ?? new Bitmap(16, 16, PixelFormat.Format24bppRgb); // defensive; MonitorCapture disposes
+                    cap = new MonitorCapture(monitorIndex, new MonitorRect(0, 0, virts[pos].Width, virts[pos].Height, false), grab);
+                }
                 _captures[monitorIndex] = cap;
             }
             MonitorCapture c = cap;
@@ -824,5 +867,6 @@ public sealed class ScreenServer : IDisposable
                 try { cap.Dispose(); } catch { }
             _captures.Clear();
         }
+        _exportReader.Dispose();
     }
 }

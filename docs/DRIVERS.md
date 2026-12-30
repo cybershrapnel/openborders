@@ -165,7 +165,7 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
 | M2 | `IddSampleDriver` builds + test-signs unmodified | **done** (2026-12-30): VS component installed → artifacts `IddSampleDriver.dll` + `IddSampleApp.exe` + auto-catalog, `MSBUILD_EXIT=0`. Pitfalls fixed en route: NuGet-package props neutralized (package ships `Build.Tasks.18.0.dll`, targets want 17.0 under MSBuild17 → MSB4062; installed Kits 26100 has 17.0 ✓); toolsets land platform-scoped (`Platforms\x64\PlatformToolsets\…`, not top-level); Spectre libs absent → `-p:Driver_SpectreMitigation=false` (MSB8040) |
 | M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | **done (via VDD)** — `VirtualAudioDriver.sys` (KMDF audio; package INF+cat) and `MttVDD.dll` (IddCx 1.11 HDR display) build clean (`AUDIO_EXIT=0` / `DISPLAY_EXIT=0`) and are signed with the staged cert (consistent Inf2Cat catalogs). Gaps fixed en route: WDF submodule init; ATL component (`Microsoft.VisualStudio.Component.VC.ATL`); package-28000 `um\iddcx\1.11` headers (vcxproj include patch); `-p:IDDCX_LIB_PATH=<pkg>\c\Lib\10.0.28000.0\um\x64\iddcx\1.11\` (Kits 26100 has no 1.11 libs). OpenVAC itself still needs LLVM clang-cl |
 | M4 | Virtual monitor loads & appears in Display settings (test-signing on) | pending — needs reboot |
-| M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | **driver side done** (vdd branch `openborders-m5` @ 1155715, built + test-signed 2026-12-30); reader side next |
+| M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | **both sides done** (driver: vdd branch `openborders-m5` @ 1155715, built + test-signed; reader: `FrameExportReader` + config flag + Setup card + step20, self-test 20/20 — 2026-12-30); E2E proof awaits driver install + reboot |
 | M6 | `OpenBorders Cable` endpoints load; loopback test PASS | pending — needs reboot |
 | M7 | Grid-audio endpoint selection (host source / viewer sink) + self-test step | **done** (71e686e): `AudioEndpoints` + config fields + SetupForm combos + device-aware capture/playback; self-test **step19** green (19/19 ALL PASSED) |
 | M8 | Virtual screen served from swap-chain export (headless-host use case) | pending — rides M5 |
@@ -246,7 +246,35 @@ test cert — dll + regenerated catalog). What shipped:
 then restart the display adapter / reboot. The driver log gains
 "OpenBorders frame export ENABLED (instance)." when the gate is on.
 
-**Reader side (next)**: `Core/FrameExportReader.cs` in OpenBorders (open section
-+ event by name, validate `OBEX` header, hand pixels to the capture pipeline →
-TileDiffer → existing `ob-screen-frame` stream) + a "Virtual monitors (beta)"
-card in SetupForm. That completes M8.
+### Reader side — DONE (2026-12-30)
+
+Shipped in OpenBorders (main):
+
+- **`Core/FrameExportReader.cs`** — probes `Global\OpenBorders.FrameExport.Ready.0..7`
+  and, for each live instance, runs a reader thread that waits on the event,
+  maps the section, validates the `OBEX` header, and caches the full frame.
+  `GrabLatest()` converts the cached BGRA8/RGBA8 payload into a fresh 24bpp
+  `Bitmap` (both formats decode to identical pixels — asserted in step20).
+  Event handles re-open every 10 s so driver restarts are picked up; every
+  Win32 failure degrades to "no virtual monitors" and never touches the
+  normal screen path.
+- **`ScreenServer`** — `EffectiveMonitors()` appends detected virtual monitors
+  after the physical ones (ack JSON + cmd1 bounds follow automatically);
+  `Watch()` routes indices >= physical count to a `MonitorCapture` fed by the
+  reader's `captureOverride` (fresh bitmap per call, as the capture contract
+  requires). Virtual monitors are **view-only in v1**: input commands aimed at
+  virtual indices are dropped (injecting would hit the real desktop, not the
+  headless display).
+- **Config** — `VirtualMonitorsEnabled` (default false; additive field, older
+  configs omit it). **SetupForm** — "Virtual monitors (beta)" card: checkbox +
+  live probe status (`#0: 1920x1080 (N frames)`, or guidance when nothing is
+  exported yet).
+- **Self-test step20** — synthetic OBEX section through parse + conversion for
+  both formats (pixel-exact channel-order assertions), plus rejection of
+  zeroed/truncated headers. Full bar: **20/20 PASS** (2026-12-30).
+
+End-to-end proof still needs the driver installed + the test-signing reboot
+(above), then: enable the export gate, put a window on the virtual monitor,
+tick the checkbox — the virtual monitor shows up in the viewer list. That
+closes M5 and sets up M8 (virtual screen served from the swap-chain export,
+the headless-host use case).

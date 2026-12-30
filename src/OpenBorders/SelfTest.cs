@@ -1214,6 +1214,45 @@ public static class SelfTest
                         failures.Add("step19: audio endpoint wiring (" + string.Join("; ", step19) + ")");
                 }
             }
+
+            // ---- step20: frame-export (M5) OBEX parse + BGRA->24bpp conversion ----
+            {
+                List<string> step20 = new();
+                try
+                {
+                    const int w = 4, h = 2;
+                    // Both accepted formats must land on identical 24bpp pixels:
+                    // B8G8R8A8 maps straight through, R8G8B8A8 swaps channels.
+                    foreach (uint fmt in new uint[] { 87u, 28u })
+                    {
+                        byte[] section = FrameExportReader.BuildSyntheticFrame(w, h, fmt, seed: 7);
+                        FrameExportReader.ParseResult p = FrameExportReader.ParseObex(section);
+                        if (!p.Ok) { step20.Add($"format {fmt} did not parse"); continue; }
+                        if (p.Width != w || p.Height != h || p.Stride != (uint)(w * 4) || p.PayloadSize != (uint)(w * h * 4))
+                            step20.Add($"format {fmt} header fields wrong ({p.Width}x{p.Height} stride {p.Stride} payload {p.PayloadSize})");
+                        using Bitmap bmp = FrameExportReader.ToBitmap24(section, p);
+                        if (bmp.Width != w || bmp.Height != h) { step20.Add("bitmap dims wrong"); continue; }
+                        BitmapData d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                        byte b0 = Marshal.ReadByte(d.Scan0, 0);
+                        byte g0 = Marshal.ReadByte(d.Scan0, 1);
+                        byte r0 = Marshal.ReadByte(d.Scan0, 2);
+                        bmp.UnlockBits(d);
+                        byte eb = 7, eg = 14, er = 21; // pixel (0,0) with seed 7: B=7, G=14, R=21
+                        if (b0 != eb || g0 != eg || r0 != er)
+                            step20.Add($"format {fmt} pixel (0,0) = {b0},{g0},{r0} want {eb},{eg},{er}");
+                    }
+                    if (FrameExportReader.ParseObex(new byte[FrameExportReader.HeaderSize]).Ok)
+                        step20.Add("zeroed header must not parse");
+                    byte[] full = FrameExportReader.BuildSyntheticFrame(w, h, 87u, 7);
+                    if (FrameExportReader.ParseObex(full[..40]).Ok)
+                        step20.Add("short buffer must not parse");
+                }
+                catch (Exception ex) { step20.Add("threw: " + ex.Message); }
+                Console.WriteLine((step20.Count == 0 ? "PASS" : "FAIL")
+                    + "  step20: frame-export OBEX parse + channel conversion (both formats)");
+                if (step20.Count > 0)
+                    failures.Add("step20: frame-export reader (" + string.Join("; ", step20) + ")");
+            }
         }
         catch (Exception ex)
         {

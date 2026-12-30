@@ -89,6 +89,11 @@ public sealed class AppConfig
     /// (viewer side). Empty = system default. Can be the cable's speaker
     /// endpoint or a physical output.</summary>
     public string AudioPlaybackEndpointId { get; set; } = "";
+    /// <summary>M5: when true, frames exported by the MttVDD virtual display
+    /// driver (named sections "Global\OpenBorders.FrameExport.n") are served
+    /// as additional virtual monitors on the screen sideband. Additive field:
+    /// older configs omit it (defaults false).</summary>
+    public bool VirtualMonitorsEnabled { get; set; } = false;
     /// <summary>Where files dropped onto a remote screen land on THIS machine.
     /// Null/empty =&gt; %USERPROFILE%\Downloads\OpenBorders. Additive field:
     /// older configs simply omit it (WhenWritingNull).</summary>

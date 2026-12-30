@@ -44,7 +44,7 @@ public sealed class SetupForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(560, 1188);
+        ClientSize = new Size(560, 1284);
         AutoScroll = true; // short working area => scroll instead of hiding buttons
 
         BuildUi(cfg);
@@ -403,26 +403,54 @@ public sealed class SetupForm : Form
         audioHint.Size = new Size(480, 32);
         card3.Controls.Add(audioHint);
 
+        // ---- card 5: virtual monitors (M5 frame export) ----
+        Panel card4 = Theme.CardPanel();
+        card4.Location = new Point(24, 1092);
+        card4.Size = new Size(512, 84);
+        Controls.Add(card4);
+
+        card4.Controls.Add(Theme.SectionTitle("Virtual monitors (beta)"));
+        ((Label)card4.Controls[0]).Location = new Point(16, 12);
+
+        _chkVirtualMon = new CheckBox
+        {
+            Text = "Stream MttVDD exported frames as virtual monitors",
+            ForeColor = Theme.Fg,
+            BackColor = Theme.Card,
+            Font = new Font("Segoe UI", 9f),
+            AutoSize = true,
+            Location = new Point(16, 40),
+            Checked = cfg.VirtualMonitorsEnabled,
+            UseMnemonic = false,
+        };
+        card4.Controls.Add(_chkVirtualMon);
+
+        _lblVirtualStatus = Theme.HintLabel("Probing for exported frames...");
+        _lblVirtualStatus.Location = new Point(16, 62);
+        _lblVirtualStatus.Size = new Size(480, 16);
+        card4.Controls.Add(_lblVirtualStatus);
+        ProbeVirtualMonitors();
+
         // ---- error + action buttons ----
         _lblError = new Label
         {
             AutoSize = true,
             ForeColor = Theme.RedSoft,
             Font = new Font("Segoe UI", 8.5f),
-            Location = new Point(24, 1092),
+            Location = new Point(24, 1188),
             MaximumSize = new Size(512, 0),
             UseMnemonic = false,
         };
         Controls.Add(_lblError);
 
         Button btnCancel = Theme.FlatButton("Run in tray");
-        btnCancel.Location = new Point(272, 1136);
+        btnCancel.Location = new Point(272, 1232);
         btnCancel.Size = new Size(120, 34);
         btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
 
         Button btnSave = Theme.AccentButton("Save && connect");
-        btnSave.Location = new Point(400, 1136);
+        btnSave.Location = new Point(400, 1232);
         btnSave.Size = new Size(136, 34);
         btnSave.Click += (_, _) => TrySave();
         Controls.Add(btnSave);
@@ -548,6 +576,28 @@ public sealed class SetupForm : Form
     static string SelectedEndpointId(List<string> ids, ComboBox cmb)
         => cmb.SelectedIndex >= 0 && cmb.SelectedIndex < ids.Count ? ids[cmb.SelectedIndex] : "";
 
+    CheckBox _chkVirtualMon = null!;
+    Label _lblVirtualStatus = null!;
+
+    /// <summary>One-shot probe: how many MttVDD export instances are live
+    /// (shown on the virtual-monitors card).</summary>
+    void ProbeVirtualMonitors()
+    {
+        try
+        {
+            using FrameExportReader reader = new();
+            reader.EnsureStarted();
+            List<(int Index, int Width, int Height, long Frames)> det = reader.DetectedMonitors();
+            _lblVirtualStatus.Text = det.Count == 0
+                ? "No exported frames yet - install the display driver, enable OpenBordersExport, and show something on the virtual monitor."
+                : string.Join("   ", det.ConvertAll(d => $"#{d.Index}: {d.Width}x{d.Height} ({d.Frames} frames)"));
+        }
+        catch (Exception ex)
+        {
+            _lblVirtualStatus.Text = "Probe failed: " + ex.Message;
+        }
+    }
+
     private void TrySave()
     {
         _lblError.Text = "";
@@ -560,6 +610,7 @@ public sealed class SetupForm : Form
             ShareClipboard = _chkClipboard.Checked,
             AudioCaptureEndpointId = SelectedEndpointId(_audioCaptureIds, _cmbAudioCapture),
             AudioPlaybackEndpointId = SelectedEndpointId(_audioPlaybackIds, _cmbAudioPlayback),
+            VirtualMonitorsEnabled = _chkVirtualMon.Checked,
             FileDropDir = string.IsNullOrWhiteSpace(_txtDropDir.Text) ? null : _txtDropDir.Text.Trim(),
             FirstRun = false,
         };
