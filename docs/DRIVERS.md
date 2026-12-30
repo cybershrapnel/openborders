@@ -165,11 +165,52 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
 | M2 | `IddSampleDriver` builds + test-signs unmodified | **done** (2026-12-30): VS component installed → artifacts `IddSampleDriver.dll` + `IddSampleApp.exe` + auto-catalog, `MSBUILD_EXIT=0`. Pitfalls fixed en route: NuGet-package props neutralized (package ships `Build.Tasks.18.0.dll`, targets want 17.0 under MSBuild17 → MSB4062; installed Kits 26100 has 17.0 ✓); toolsets land platform-scoped (`Platforms\x64\PlatformToolsets\…`, not top-level); Spectre libs absent → `-p:Driver_SpectreMitigation=false` (MSB8040) |
 | M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | **done (via VDD)** — `VirtualAudioDriver.sys` (KMDF audio; package INF+cat) and `MttVDD.dll` (IddCx 1.11 HDR display) build clean (`AUDIO_EXIT=0` / `DISPLAY_EXIT=0`) and are signed with the staged cert (consistent Inf2Cat catalogs). Gaps fixed en route: WDF submodule init; ATL component (`Microsoft.VisualStudio.Component.VC.ATL`); package-28000 `um\iddcx\1.11` headers (vcxproj include patch); `-p:IDDCX_LIB_PATH=<pkg>\c\Lib\10.0.28000.0\um\x64\iddcx\1.11\` (Kits 26100 has no 1.11 libs). OpenVAC itself still needs LLVM clang-cl |
 | M4 | Virtual monitor loads & appears in Display settings (test-signing on) | pending — needs reboot |
-| M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | pending |
+| M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | **design done** (§ M5 below); implementation next |
 | M6 | `OpenBorders Cable` endpoints load; loopback test PASS | pending — needs reboot |
 | M7 | Grid-audio endpoint selection (host source / viewer sink) + self-test step | **done** (71e686e): `AudioEndpoints` + config fields + SetupForm combos + device-aware capture/playback; self-test **step19** green (19/19 ALL PASSED) |
-| M8 | Virtual screen served from swap-chain export (headless-host use case) | pending |
+| M8 | Virtual screen served from swap-chain export (headless-host use case) | pending — rides M5 |
 | M9 | Mirror re-display mode; attestation signing (production) | future |
 
 M4/M6 need `testsigning on` + a reboot — a deliberate user decision, not
 something this program does silently.
+
+## M5 — Frame export design (v1, 2026-12-30)
+
+**Tap point** (`MttVDD/Driver.cpp`, `SwapChainProcessor::RunCore` ~:3495–3553): the
+acquire/release loop already holds every composited surface
+(`IddCxSwapChainReleaseAndAcquireBuffer2` → `pD3D12Surface`/`pSurface` +
+`PresentationFrameNumber`) and then *discards* it — the driver logs "VDD consumes the
+surface without sending it to a device" and reports `IDDCX_FRAME_STATUS_DROPPED`.
+The export taps between acquire and `IddCxSwapChainFinishedProcessingFrame`.
+
+**Mechanism** (MttVDD is UMDF = user mode → Win32 named objects, no kernel tricks):
+
+- When export is enabled, the driver creates per-processor-instance named objects:
+  section `Global\OpenBorders.FrameExport.<n>` (64-byte header + w·h·4) and event
+  `Global\OpenBorders.FrameExport.Ready.<n>`.
+- Per frame: surface → `ID3D11Texture2D::GetDesc()` (w/h/format/stride) →
+  `CopyResource` into a `D3D11_USAGE_STAGING` texture → `Map` → memcpy pixels into
+  the mapped section → header update (magic `OBEX`, version, frameNumber, w, h,
+  DXGI_FORMAT, stride, QPC timestamp) → `SetEvent(Ready)`.
+- **v1 = D3D11 path only**: enabling export forces `d3d12SwapChain=false` (D3D12
+  readback needs a readback heap + fences — v2).
+- Gating: new setting `OpenBordersExport` via the existing config pattern
+  (`EnabledQuery`, cf. `D3D12SwapChainEnabled`), default **off** → zero overhead
+  when unused.
+- Throttle: skip a copy when the QPC delta < `OpenBordersExportMinIntervalMs`
+  (default 16 ms); the loop only wakes on new frames anyway, and TileDiffer
+  dedupes unchanged tiles downstream regardless.
+
+**Reader side (OpenBorders)**: new `Core/FrameExportReader.cs` — opens section +
+event by name, waits, validates the header, and feeds pixels into the existing
+capture pipeline as a screen source → TileDiffer → same `ob-screen-frame` stream
+path (AAD unchanged); viewers render in `ScreenViewForm`. SetupForm gains a
+"Virtual monitors (beta)" card listing detected `OpenBorders.FrameExport.*`
+sections. This completes M8: a headless host runs MttVDD and the grid streams its
+virtual monitor like any other screen.
+
+**Risks / open items**: section-name collisions across adapters (suffix with the
+render-adapter LUID); HDR formats (R10G10B10A2/scRGB) need a reader-side
+conversion decision (v1: accept BGRA8/RGBA8 only); driver restart races (reader
+re-opens on `ERROR_FILE_NOT_FOUND`, resets the event); multi-processor ordering
+(one section per processor, reader picks by index).
