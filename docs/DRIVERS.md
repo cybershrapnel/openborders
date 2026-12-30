@@ -1,0 +1,135 @@
+# OpenBorders driver program — virtual display & virtual audio
+
+Status: **planning + toolchain setup** (this doc is the wiring plan; build status
+lives in the milestone table at the bottom). Two kernel/driver projects complete
+the roadmap items the README marks as "separate project":
+
+- **A. Virtual display (IddCx)** — a real OS-level virtual monitor, so a peer
+  (or a headless machine's own screen) exists as a genuine display in Windows.
+- **B. Virtual audio cable** — a real render+capture audio endpoint pair, so
+  grid audio becomes a first-class device apps can target explicitly.
+
+## Clean-room / licensing policy
+
+Both drivers are built from **open-source ancestors only**:
+
+| Component | Base | License |
+|---|---|---|
+| Virtual display | Microsoft `Windows-driver-samples` → `video/IndirectDisplay/IddSampleDriver` (IddCx 1.4, UMDF) + `IddSampleApp`; upgrade candidate: **VirtualDrivers/Virtual-Display-Driver** (`MttVDD.sln`, IddCx 1.11, HDR/EDID, shipping releases) | MIT (both) |
+| Virtual audio | **OpenVAC** (KMDF 1.15 + PortCls WaveRT, 4-cable, tested) ← **AudioMirror** (MIT) ← Microsoft **SysVAD/SimpleAudioSample**; also in-repo: VirtualDrivers `Virtual-Audio-Driver (Latest Stable)` | MIT |
+
+Proprietary drivers (VB-Cable, real virtual-display products) are **never** a
+code source — REA/Ghidra analysis of them may inform *behavior* comparisons
+(documented in `VBCABLE-RE.md`), but our code derives exclusively from the MIT
+trees above. That keeps "our own" literally true and distributable.
+
+## A. Virtual display (IddCx)
+
+### What the sample gives us
+
+`IddSampleDriver` is a UMDF indirect-display driver: `IndirectDeviceContext`
+(manages the monitor + swap-chain arrival), `Direct3DDevice` (DXGI/D3D on the
+render GPU), `SwapChainProcessor` (dedicated frame-processing thread). The
+sample **enumerates one monitor and drops every frame** — headless by design.
+`IddSampleApp` instantiates the software device from user mode.
+
+### What we build ("OpenBordersDisplay")
+
+1. Fork the sample; unique `DeviceGroupId` (dedicated UMDF pool — the sample
+   README's production note), proper INF/device info.
+2. **Frame export**: extend `SwapChainProcessor::RunCore` to copy each
+   composited frame out (shared-memory ring or DXGI shared handles) instead of
+   dropping it — this is the piece that makes the virtual monitor *useful*:
+   user mode can read exactly what Windows rendered onto it.
+3. **User-mode wiring in OpenBorders**: a `DisplayProvider` module that owns
+   the export pipe and can (a) feed the exported frames into the existing
+   `ScreenServer` capture path (virtual screen served to peers over the
+   sideband, identical wire format), and (b) later accept peer frames for a
+   mirror/re-display mode.
+
+### Honest use cases (and the one that isn't)
+
+- **Headless host gets a real monitor**: a PC with no display (mini-PC, lid-closed
+  laptop) creates the virtual monitor; OpenBorders streams it to any peer like a
+  physical one; the peer controls it. Works end-to-end with the shipped screen
+  stack — this is the v1 payoff.
+- **Capture/encode pipeline**: any windows arranged on the virtual monitor can
+  be captured from user mode (recording, streaming, screenshots of a desktop
+  arrangement).
+- **NOT v1 — "peer's desktop appears as a monitor you see on your physical
+  screen"**: an indirect display's content is whatever Windows composites onto
+  it; showing that content back on a *physical* monitor is a user-mode
+  re-display (mirror) layer on top of the frame export, not something IddCx
+  does by itself. Planned as a later milestone once the export path is proven.
+
+### Build / sign / load
+
+- Toolchain: **WDK 10.0.26100** + **VS 2022 BuildTools** (MSVC 14.44) — both
+  installed on the dev box; `msbuild IddSampleDriver.sln /p:Platform=x64
+  /p:Configuration=Release` via a WDK-enabled dev shell (`vcvars64.bat` +
+  Windows Kits env).
+- **Test signing** (dev machines): self-signed cert
+  (`New-SelfSignedCertificate -Type CodeSigningCert`), `signtool sign /fd SHA256`
+  on `.sys` + catalog sign for the INF package; machine needs
+  `bcdedit /set testsigning on` + reboot. **Dev box Secure Boot is currently
+  OFF** (`UEFFSecureBoot=0`), so test-signed loading is viable here.
+- **Production signing**: Microsoft attestation via Partner Center Hardware
+  Developer program (paid EV cert) — the only path that loads with Secure Boot
+  ON on user machines. Documented, not yet undertaken (costs money).
+- Load risk: kernel/UMDF driver bugs can bugcheck. Develop and first-load in a
+  **VM** or behind a restore point; Driver Verifier on during bring-up.
+
+## B. Virtual audio cable
+
+### What the base gives us
+
+OpenVAC: one `src\` tree compiled into independent cable packages
+(`CableConfig.h` per variant); render endpoint → per-cable `RingBuffer`
+(16-bit stereo, prefill, overflow/underrun, rate-resampling between render and
+capture streams) → capture endpoint. KMDF 1.15 + PortCls WaveRT. Ships
+`tools\build.ps1` (build → validate → optionally sign → package), install /
+uninstall cmd+ps1, a device tool, and a 16-check `OpenVACLoopbackTest.exe`
+(loopback + cross-cable isolation, `OVERALL: PASS` when healthy).
+
+### What we build ("OpenBorders Cable")
+
+1. Fork OpenVAC; ship **one branded cable** first (`Speakers (OpenBorders)` /
+   `Microphone (OpenBorders)`), keeping the multi-cable machinery available.
+2. Reuse its build/sign/package/test pipeline as-is (MIT attribution kept in
+   `THIRD-PARTY-NOTICE.md`).
+
+### Wiring into grid audio (user mode — no driver changes)
+
+Today `ScreenServer.AudioLoop` loopback-captures the **default render
+endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
+
+- **Host side — per-app audio to peers**: add an endpoint choice
+  (`AppConfig.AudioSourceDeviceId`); when set, capture *that* render endpoint
+  instead of the default. Point any app's output at `Speakers (OpenBorders)`
+  and only that app's audio streams to the viewer. NAudio's
+  `WasapiLoopbackCapture(device)` already accepts a target MMDevice — wiring is
+  a config field + a device-picker combo in the viewer/Setup UI.
+- **Viewer side — peer audio as a local source**: add
+  `AppConfig.AudioSinkDeviceId`; play received audio into the cable's render
+  endpoint, and other local apps (OBS, Discord, a DAW) capture
+  `Microphone (OpenBorders)` to consume the peer's audio as a microphone.
+- Self-test: a new step drives the cable endpoints when present (tone into
+  cable render → assert PCM out of cable capture, mirrored of step 13's
+  loopback trick), SKIPs gracefully when the driver isn't installed.
+
+## Milestones
+
+| # | Milestone | Status |
+|---|---|---|
+| M1 | Toolchain: WDK 10.0.26100 + BuildTools + sample/OpenVAC sources local | **in progress** (WDK installing) |
+| M2 | `IddSampleDriver` builds + test-signs unmodified | pending |
+| M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | pending |
+| M4 | Virtual monitor loads & appears in Display settings (test-signing on) | pending — needs reboot |
+| M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | pending |
+| M6 | `OpenBorders Cable` endpoints load; loopback test PASS | pending — needs reboot |
+| M7 | Grid-audio endpoint selection (host source / viewer sink) + self-test step | pending |
+| M8 | Virtual screen served from swap-chain export (headless-host use case) | pending |
+| M9 | Mirror re-display mode; attestation signing (production) | future |
+
+M4/M6 need `testsigning on` + a reboot — a deliberate user decision, not
+something this program does silently.
