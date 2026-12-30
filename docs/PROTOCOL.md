@@ -280,6 +280,9 @@ viewer (ScreenClient)                        host (ScreenServer)
   │ ◀──────── len | Enc(jpeg, "ob-screen-frame") ─────────── │  ~20 fps, q65
   │ ── len | Enc([u64 tick], "ob-screen-ping") ─────────▶ │  1 Hz latency probe:
   │ ◀──────── len | Enc([u64 tick], "ob-screen-ping") ─── │  peer echoes verbatim (RTT ms)
+  │ ── len | Enc([8=audio-start]|[9=audio-stop], cmd) ──▶ │
+  │ ◀──────── len | Enc([rate][ch][bits], "ob-audio-hdr") │  grid audio: host output
+  │ ◀──────── len | Enc([u32 len][pcm16 stereo], adata) ─ │  -> viewer, 16-bit stereo
   │ ── len | Enc([3=move][u16 xN][u16 yN], "ob-screen-cmd") ▶ │  click-to-control:
   │ ── len | Enc([4=button]/[5=wheel]/[6=key]/[7=release]) ▶ │  injected on host
   │ ── len | Enc([1=begin][idx][name][size][sha256], file) ▶ │
@@ -327,6 +330,14 @@ viewer (ScreenClient)                        host (ScreenServer)
   TickCount64]` under AAD `ob-screen-ping`; the host echoes the bytes
   verbatim and the viewer shows the round trip in milliseconds next to
   fps/KB-s. Self-test step 11b asserts the echo comes back.
+- **Grid audio (VB-Cable over the network):** cmd kinds `8`=start /
+  `9`=stop turn the host's output audio into a stream on that viewer
+  connection: WASAPI loopback capture normalized to 16-bit stereo PCM —
+  a one-time `ob-audio-hdr` (`[u32 rate][u16 ch][u16 bits]`), then
+  `[u32 pcmLen][pcm]` chunks under `ob-audio-data` (~192 KB/s at
+  48 kHz). Same AES-GCM session, same grid-key auth — the encrypted
+  sibling of VBAN (reverse-engineering notes: `docs/VBCABLE-RE.md`).
+  Self-test step 13 plays a local tone and asserts the PCM arrives.
 - **Firewall:** `Program.cs` adds a best-effort rule for the sideband port
   alongside the grid/pairing rules.
 - Not part of the mesh protocol: no new `PacketType`s, no topology exchange —

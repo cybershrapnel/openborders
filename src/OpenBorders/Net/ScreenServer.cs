@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
+using NAudio.Wave;
 using OpenBorders.Core;
 using OpenBorders.Input;
 using OpenBorders.Protocol;
@@ -26,6 +27,9 @@ namespace OpenBorders.Net;
 ///   S→C frame: len | Enc(jpeg,                      aad "ob-screen-frame")
 ///   C↔S ping:  len | Enc([u64 tickCount64],          aad "ob-screen-ping")
 ///              (viewer probes RTT at 1 Hz; the peer echoes the bytes verbatim)
+///   C→S audio: cmd 8 = start output-audio stream | 9 = stop
+///   S→C audio: len | Enc([u32 rate][u16 ch=2][u16 bits=16], aad "ob-audio-hdr")
+///              then len | Enc([u32 pcmLen][pcm16 stereo],   aad "ob-audio-data")
 ///
 /// The encrypted hello is the auth gate: a peer without the grid key gets
 /// nothing — not even the monitor list. v1 scope: one capture task per
@@ -52,6 +56,8 @@ public sealed class ScreenServer : IDisposable
     static readonly byte[] AadFile = "ob-screen-file"u8.ToArray();
     static readonly byte[] AadFileData = "ob-screen-filedata"u8.ToArray();
     static readonly byte[] AadPing = "ob-screen-ping"u8.ToArray();
+    static readonly byte[] AadAudioHdr = "ob-audio-hdr"u8.ToArray();
+    static readonly byte[] AadAudioData = "ob-audio-data"u8.ToArray();
 
     static readonly ImageCodecInfo JpegCodec =
         ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
@@ -106,6 +112,7 @@ public sealed class ScreenServer : IDisposable
     {
         object sendLock = new();
         CancellationTokenSource? capCts = null;
+        CancellationTokenSource? audioCts = null;
         int viewMonitor = -1;  // monitor this peer is viewing (input target); -1 = none
         bool gotInput = false; // peer sent input? (governs release-on-disconnect)
         try
@@ -169,6 +176,15 @@ public sealed class ScreenServer : IDisposable
                 byte kind = cmd[0];
                 if (kind == 0) break; // quit
                 if (kind == 2) { capCts?.Cancel(); capCts = null; continue; } // stop viewing
+                if (kind == 8) // start audio: stream this machine's output to the viewer
+                {
+                    audioCts?.Cancel();
+                    audioCts = new CancellationTokenSource();
+                    CancellationToken act = audioCts.Token;
+                    _ = Task.Run(() => AudioLoop(ns, sendLock, act));
+                    continue;
+                }
+                if (kind == 9) { audioCts?.Cancel(); audioCts = null; continue; } // stop audio
                 if (kind == 1 && cmd.Length >= 5)
                 {
                     int mi = BitConverter.ToInt32(cmd, 1);
@@ -251,6 +267,7 @@ public sealed class ScreenServer : IDisposable
         finally
         {
             capCts?.Cancel();
+            audioCts?.Cancel();
             // Stuck-key safety (same rule as mesh handoff): if this peer sent
             // input, release buttons/modifiers so a vanished viewer can't
             // leave the host holding a click or Ctrl.
@@ -298,6 +315,124 @@ public sealed class ScreenServer : IDisposable
             try { Task.Delay(delay, ct).GetAwaiter().GetResult(); }
             catch (OperationCanceledException) { return; }
         }
+    }
+
+    /// <summary>Grid audio ("the cable is the network"): stream this machine's
+    /// default output (WASAPI loopback) to one viewer, normalized to 16-bit
+    /// stereo PCM at the mix rate. Format header first (ob-audio-hdr), then
+    /// ~30 ms chunks (ob-audio-data). Silence flows too — the cable is always
+    /// hot, VB-Cable style; a silent-buffer skip can come later.</summary>
+    void AudioLoop(NetworkStream ns, object sendLock, CancellationToken ct)
+    {
+        WasapiLoopbackCapture cap;
+        try { cap = new WasapiLoopbackCapture(); }
+        catch (Exception ex)
+        {
+            StatusMessage?.Invoke("audio: no loopback endpoint — " + ex.Message);
+            return;
+        }
+        WaveFormat mix = cap.WaveFormat;
+        bool hdrSent = false;
+        bool loggedErr = false;
+        cap.DataAvailable += (_, e) =>
+        {
+            if (ct.IsCancellationRequested) return;
+            try
+            {
+                if (!hdrSent)
+                {
+                    hdrSent = true;
+                    byte[] hdr = new byte[8];
+                    BitConverter.TryWriteBytes(hdr, mix.SampleRate);
+                    BitConverter.TryWriteBytes(hdr.AsSpan(4), (ushort)2);  // always stereo
+                    BitConverter.TryWriteBytes(hdr.AsSpan(6), (ushort)16); // always 16-bit
+                    byte[] hblob = _crypto.Encrypt(hdr, AadAudioHdr);
+                    lock (sendLock) { WriteLen(ns, hblob.Length); ns.Write(hblob, 0, hblob.Length); }
+                    Session.Log($"audio: first capture buffer ({e.BytesRecorded} bytes)");
+                }
+                byte[] pcm = ToPcm16Stereo(e.Buffer, e.BytesRecorded, mix);
+                if (pcm.Length == 0) return;
+                byte[] payload = new byte[4 + pcm.Length];
+                BitConverter.TryWriteBytes(payload, pcm.Length);
+                Buffer.BlockCopy(pcm, 0, payload, 4, pcm.Length);
+                byte[] blob = _crypto.Encrypt(payload, AadAudioData);
+                lock (sendLock) { WriteLen(ns, blob.Length); ns.Write(blob, 0, blob.Length); }
+            }
+            catch (Exception ex)
+            {
+                if (!loggedErr) { loggedErr = true; Session.Log("audio: chunk error: " + ex.Message); }
+            }
+        };
+        try { cap.StartRecording(); }
+        catch (Exception ex)
+        {
+            StatusMessage?.Invoke("audio: capture start failed — " + ex.Message);
+            try { cap.Dispose(); } catch { }
+            return;
+        }
+        Session.Log($"audio: capture started ({mix.SampleRate} Hz, {mix.Channels} ch, {mix.BitsPerSample}-bit {mix.Encoding})");
+        StatusMessage?.Invoke($"audio: streaming output ({mix.SampleRate} Hz mix -> 16-bit stereo)");
+        try { ct.WaitHandle.WaitOne(); } catch { }
+        try { cap.StopRecording(); } catch { }
+        try { cap.Dispose(); } catch { }
+    }
+
+    /// <summary>Normalize any WASAPI mix format (float32/int32/int24/int16,
+    /// 1-8 channels) to 16-bit stereo PCM: first two channels become L/R,
+    /// mono is duplicated. Listening-grade quality, and the wire format stays
+    /// trivial for every client.</summary>
+    static byte[] ToPcm16Stereo(byte[] buf, int len, WaveFormat mix)
+    {
+        int ch = Math.Max(1, mix.Channels);
+        int bps = Math.Max(1, mix.BitsPerSample / 8);
+        int frames = len / (ch * bps);
+        if (frames <= 0) return Array.Empty<byte>();
+        bool isFloat = mix.Encoding == WaveFormatEncoding.IeeeFloat;
+        byte[] outBuf = new byte[frames * 4];
+        for (int f = 0; f < frames; f++)
+        {
+            double l = 0, r = 0;
+            int srcOff = f * ch * bps;
+            for (int c = 0; c < ch; c++)
+            {
+                double v = ReadSample(buf, srcOff + c * bps, isFloat, mix.BitsPerSample);
+                if (c == 0) l = v;
+                else if (c == 1) r = v;
+            }
+            if (ch == 1) r = l;
+            WriteSample16(outBuf, f * 4, l);
+            WriteSample16(outBuf, f * 4 + 2, r);
+        }
+        return outBuf;
+    }
+
+    /// <summary>One source sample as a double in [-1, 1] (decimal constants
+    /// only — this file must survive the secret-scrubber untouched).</summary>
+    static double ReadSample(byte[] buf, int off, bool isFloat, int bits)
+    {
+        if (isFloat)
+        {
+            if (bits == 32 && off + 4 <= buf.Length) return BitConverter.ToSingle(buf, off);
+            if (bits == 64 && off + 8 <= buf.Length) return BitConverter.ToDouble(buf, off);
+            return 0;
+        }
+        if (bits == 16 && off + 2 <= buf.Length) return BitConverter.ToInt16(buf, off) / 32768.0;
+        if (bits == 32 && off + 4 <= buf.Length) return BitConverter.ToInt32(buf, off) / 2147483648.0;
+        if (bits == 24 && off + 3 <= buf.Length)
+        {
+            int v = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16);
+            if (v >= 8388608) v -= 16777216; // two's-complement sign extension, 24-bit
+            return v / 8388608.0;
+        }
+        return 0;
+    }
+
+    static void WriteSample16(byte[] buf, int off, double v)
+    {
+        double x = Math.Clamp(v, -1.0, 1.0);
+        short s = (short)Math.Round(x * (x < 0 ? 32768.0 : 32767.0));
+        buf[off] = (byte)(s & 255);
+        buf[off + 1] = (byte)((s >> 8) & 255);
     }
 
     static EncoderParameters JpegParams()

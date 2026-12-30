@@ -31,6 +31,8 @@ public sealed class ScreenClient : IDisposable
     static readonly byte[] AadFile = "ob-screen-file"u8.ToArray();
     static readonly byte[] AadFileData = "ob-screen-filedata"u8.ToArray();
     static readonly byte[] AadPing = "ob-screen-ping"u8.ToArray();
+    static readonly byte[] AadAudioHdr = "ob-audio-hdr"u8.ToArray();
+    static readonly byte[] AadAudioData = "ob-audio-data"u8.ToArray();
     const int MaxFrameLen = 8 * 1024 * 1024;
     const int FileChunkSize = 256 * 1024;
     const long MaxSendFileBytes = 100L * 1024 * 1024; // MWB-parity cap
@@ -50,6 +52,12 @@ public sealed class ScreenClient : IDisposable
     public long FramesReceived;
     /// <summary>JPEG bytes received — feeds the viewer's KB/s readout.</summary>
     public long BytesReceived;
+    /// <summary>Audio PCM bytes received (ob-audio-data chunks).</summary>
+    public long AudioBytesReceived;
+    /// <summary>Fires once when a session's audio starts: [u32 rate][u16 ch][u16 bits].</summary>
+    public event Action<byte[]>? AudioFormat;
+    /// <summary>Fires per audio chunk: normalized 16-bit stereo PCM.</summary>
+    public event Action<byte[]>? AudioData;
     /// <summary>Last round-trip time in ms from a ping echo; -1 until one lands.
     /// (Not volatile — C# forbids it on double; x64 64-bit reads/writes are
     /// atomic in practice and this only feeds a status readout.)</summary>
@@ -272,6 +280,13 @@ public sealed class ScreenClient : IDisposable
         SendEncrypted(ns, payload, AadPing);
     }
 
+    /// <summary>Turn the peer's output audio ON (cmd kind 8): the host starts
+    /// WASAPI loopback capture and streams normalized PCM until kind 9 or disconnect.</summary>
+    public void SendAudioStart() => SendCmd(new byte[] { 8 });
+
+    /// <summary>Turn the peer's output audio OFF (cmd kind 9).</summary>
+    public void SendAudioStop() => SendCmd(new byte[] { 9 });
+
     void RecvLoop()
     {
         NetworkStream? ns = _ns;
@@ -300,6 +315,23 @@ public sealed class ScreenClient : IDisposable
                     long t0 = BitConverter.ToInt64(ping, 0);
                     double rtt = Environment.TickCount64 - t0;
                     LastRttMs = rtt >= 0 ? Math.Min(rtt, 60000) : 0;
+                    continue;
+                }
+
+                byte[]? ahdr = _crypto.Decrypt(blob, AadAudioHdr);
+                if (ahdr != null) { AudioFormat?.Invoke(ahdr); continue; }
+
+                byte[]? adata = _crypto.Decrypt(blob, AadAudioData);
+                if (adata != null && adata.Length >= 4)
+                {
+                    int pcmLen = BitConverter.ToInt32(adata, 0);
+                    if (pcmLen > 0 && pcmLen <= adata.Length - 4)
+                    {
+                        AudioBytesReceived += pcmLen;
+                        byte[] pcm = new byte[pcmLen];
+                        Buffer.BlockCopy(adata, 4, pcm, 0, pcmLen);
+                        AudioData?.Invoke(pcm);
+                    }
                     continue;
                 }
 

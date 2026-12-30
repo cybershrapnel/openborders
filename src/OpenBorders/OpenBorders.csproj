@@ -16,4 +16,8 @@
     <!-- Tray/window icon: loaded at runtime via Ui/AppIcon.cs (LogicalName is stable). -->
     <EmbeddedResource Include="openborders.ico" LogicalName="ob.ico" />
   </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NAudio" Version="2.2.1" />
+  </ItemGroup>
 </Project>

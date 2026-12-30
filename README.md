@@ -96,6 +96,24 @@ latency (a 1 Hz ping probe the peer echoes verbatim) next to the current
 resolution — you can see how good the stream is before driving it. Toolbars
 wrap instead of clipping at any window size or display scaling.
 
+### Grid audio (VB-Cable over the network)
+
+The viewer's toolbar has an **Audio** button: flip it and the host
+machine's output audio streams to you over the same encrypted sideband
+as the video — WASAPI loopback capture on the host, normalized to
+16-bit stereo PCM, a 250 ms jitter buffer on your end. Every grid
+machine can listen to every other: the grid *is* the cable.
+
+This is the networked, encrypted sibling of VB-Cable/VBAN — we
+reverse-engineered both (see `docs/VBCABLE-RE.md`): VB-Cable is a
+kernel-space virtual sound card on one machine; VBAN is their
+plaintext-UDP streaming protocol. Ours rides the grid-key-authenticated
+AES-GCM session, so audio is only ever as readable as the grid key.
+
+Listening-only for now: making OpenBorders appear as a real virtual
+audio *device* that apps render into needs a signed kernel driver —
+separate project, same bucket as true extended display.
+
 True OS-level "extended display" (the peer showing up as a real monitor)
 needs an IddCx virtual-display driver — a separate project.
 
@@ -149,6 +167,7 @@ input hooks off, real message pump) and verifies the whole stack:
 | 11 | Virtual screens: real monitor capture → encrypted sideband stream → JPEG decode + wrong-key refusal at the hello gate |
 | 11b | Click-to-control: input commands injected on the host (move/key/button/wheel/release-all), gated while no view is active, + ping RTT probe echoed |
 | 12 | File-drop relay: byte-identical reassembly + SHA-256, name sanitizer (traversal/reserved names), collision suffixing |
+| 13 | Grid audio: host WASAPI loopback → normalized 16-bit stereo PCM → viewer (local tone guarantees signal on idle endpoints) |
 
 Steps 8–11 run **before** the mesh (pure logic + loopback UDP) and every
 test config writes to a temp dir — the self-test can never touch your real

@@ -1,10 +1,39 @@
 using System.Diagnostics;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
 using OpenBorders.Core;
 using OpenBorders.Input;
 using OpenBorders.Net;
 using OpenBorders.Protocol;
 
 namespace OpenBorders;
+
+/// <summary>Locally generated 100 Hz tone at low amplitude — self-test step 13
+/// plays it into the default render endpoint so the WASAPI loopback always has
+/// something to capture, even on an idle machine. Effectively inaudible.</summary>
+file sealed class ToneProvider : IWaveProvider
+{
+    double _phase;
+    public WaveFormat WaveFormat { get; }
+    public ToneProvider() => WaveFormat = new WaveFormat(44100, 16, 2);
+    public int Read(byte[] buffer, int offset, int count)
+    {
+        int frames = count / 4;
+        for (int f = 0; f < frames; f++)
+        {
+            double v = Math.Sin(_phase) * 0.1;
+            _phase += 2.0 * Math.PI * 100.0 / WaveFormat.SampleRate;
+            if (_phase > 6.283185307179586) _phase -= 6.283185307179586;
+            short s = (short)(v * 32767);
+            int o = offset + f * 4;
+            buffer[o] = (byte)(s & 255);
+            buffer[o + 1] = (byte)((s >> 8) & 255);
+            buffer[o + 2] = (byte)(s & 255);
+            buffer[o + 3] = (byte)((s >> 8) & 255);
+        }
+        return frames * 4;
+    }
+}
 
 /// <summary>
 /// End-to-end self-test: runs TWO full sessions (machine A id=1, machine B
@@ -552,6 +581,79 @@ public static class SelfTest
                 Console.WriteLine((step12.Count == 0 ? "PASS" : "FAIL") + "  step12: file-drop relay (sideband transfer -> sha256 -> disk write + collisions + sanitizer)");
                 foreach (string s in step12) Console.WriteLine("      - " + s);
                 failures.AddRange(step12.Select(s => "step12: " + s));
+            }
+
+            // 13: grid audio ("the cable is the network") — the viewer turns
+            // audio ON; the host's WASAPI loopback must stream normalized
+            // 16-bit stereo PCM to it. No audio endpoint on this machine =>
+            // SKIP loudly (a headless box must not fail the suite).
+            {
+                bool endpoint = true;
+                try { using NAudio.Wave.WasapiLoopbackCapture probe = new(); }
+                catch { endpoint = false; }
+                if (!endpoint)
+                {
+                    Console.WriteLine("SKIP  step13: grid audio — no audio endpoint on this machine");
+                }
+                else
+                {
+                    List<string> step13 = new();
+                    AppConfig adCfg = new()
+                    {
+                        MachineId = 16, MachineName = "SELFTEST-AUDIO", Port = 15402,
+                        Key = "selftest-audio-key-1234567890ab", FirstRun = false,
+                        SavePathOverride = TestConfigPath("audio-host"),
+                    };
+                    ScreenServer? srv = null;
+                    try
+                    {
+                        srv = new ScreenServer(adCfg);
+                        srv.Start();
+                        Thread.Sleep(200); // listener up
+
+                        // Locally generated tone: guarantees the loopback has
+                        // something to capture even on an idle endpoint — and
+                        // exercises the whole audio path end to end.
+                        WasapiOut? tone = null;
+                        try
+                        {
+                            tone = new WasapiOut(AudioClientShareMode.Shared, true, 100);
+                            tone.Init(new ToneProvider());
+                            tone.Play();
+                        }
+                        catch { tone = null; /* best effort — ambient audio may suffice */ }
+
+                        ScreenClient cli = new("127.0.0.1", ScreenServer.PortFor(15402), adCfg.Key);
+                        cli.Handshake(16);
+                        int hdrs = 0;
+                        long audioBytes = 0;
+                        object lk = new();
+                        cli.AudioFormat += _ => { lock (lk) hdrs++; };
+                        cli.AudioData += pcm => { lock (lk) audioBytes += pcm.Length; };
+                        cli.SendAudioStart();
+                        for (int i = 0; i < 40; i++)
+                        {
+                            lock (lk) { if (hdrs > 0 && audioBytes > 4000) break; }
+                            Thread.Sleep(100);
+                        }
+                        lock (lk)
+                        {
+                            if (hdrs == 0) step13.Add("no audio format header within 4 s");
+                            else if (audioBytes == 0) step13.Add("header arrived but no PCM chunks");
+                            else if (audioBytes < 4000) step13.Add($"only {audioBytes} PCM bytes in 4 s (expected >= ~4000 at 16-bit stereo)");
+                        }
+                        cli.SendAudioStop();
+                        Thread.Sleep(300); // host must stop the capture
+                        try { tone?.Stop(); } catch { }
+                        try { tone?.Dispose(); } catch { }
+                        cli.Dispose();
+                    }
+                    catch (Exception ex) { step13.Add("exception: " + ex.Message); }
+                    finally { srv?.Dispose(); }
+                    Console.WriteLine((step13.Count == 0 ? "PASS" : "FAIL") + "  step13: grid audio (loopback -> 16-bit stereo PCM -> viewer)");
+                    foreach (string s in step13) Console.WriteLine("      - " + s);
+                    failures.AddRange(step13.Select(s => "step13: " + s));
+                }
             }
 
             sa.Start(installInputHooks: false);

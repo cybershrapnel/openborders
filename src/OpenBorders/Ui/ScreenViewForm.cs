@@ -1,4 +1,6 @@
 using System.Drawing.Drawing2D;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
 using OpenBorders.Core;
 using OpenBorders.Net;
 
@@ -34,6 +36,7 @@ public sealed class ScreenViewForm : Form
     readonly Button _btnConnect;
     readonly Button _btnFit;
     readonly Button _btnControl;
+    readonly Button _btnAudio;
     readonly Label _status = new()
     {
         AutoSize = false,
@@ -53,6 +56,10 @@ public sealed class ScreenViewForm : Form
     bool _fit = true;
     bool _connected;
     bool _controlOn;
+    bool _audioOn;
+    WasapiOut? _audioOut;
+    BufferedWaveProvider? _audioBuf;
+    readonly object _audioLock = new();
     Rectangle _lastDst;   // where the current frame was drawn (input mapping)
     string _peerName = "";
     int _frameCount;
@@ -90,6 +97,10 @@ public sealed class ScreenViewForm : Form
         _btnControl.Size = new Size(104, 28);
         _btnControl.Click += (_, _) => ToggleControl();
 
+        _btnAudio = Theme.FlatButton("Audio");
+        _btnAudio.Size = new Size(96, 28);
+        _btnAudio.Click += (_, _) => ToggleAudio();
+
         _cmbMachine.BackColor = Theme.Input;
         _cmbMachine.ForeColor = Theme.Fg;
         _cmbMonitor.BackColor = Theme.Input;
@@ -104,6 +115,7 @@ public sealed class ScreenViewForm : Form
         _topBar.Controls.Add(_cmbMonitor);
         _topBar.Controls.Add(_btnFit);
         _topBar.Controls.Add(_btnControl);
+        _topBar.Controls.Add(_btnAudio);
 
         // Control (phase 2): while enabled, mouse/keyboard on the picture are
         // forwarded to the peer and injected there.
@@ -200,12 +212,19 @@ public sealed class ScreenViewForm : Form
         _frameCount = 0;
         _lastFpsCount = 0;
         cli.Frame += OnFrame;
+        cli.AudioFormat += hdr => StartAudioPlayback(hdr); // recv thread — lock-guarded
+        cli.AudioData += FeedAudio;                        // recv thread — lock-guarded
         cli.Closed += reason => SafeInvoke(() =>
         {
             _status.Text = "stream ended: " + reason;
             _connected = false;
             _controlOn = false;
             _btnControl.Text = "Control";
+            _audioOn = false;
+            _btnAudio.Text = "Audio";
+            _btnAudio.BackColor = Theme.CardHi;
+            _btnAudio.ForeColor = Theme.Fg;
+            StopAudioPlayback();
             _btnConnect.Enabled = true;
         });
 
@@ -340,6 +359,96 @@ public sealed class ScreenViewForm : Form
     {
         if (!_controlOn) return;
         try { _client?.SendReleaseAll(); } catch { /* best effort */ }
+    }
+
+    // ---- grid audio ("the cable is the network": VB-Cable across the grid) ----
+
+    void ToggleAudio()
+    {
+        if (!_connected)
+        {
+            _status.Text = "connect first, then enable audio";
+            return;
+        }
+        _audioOn = !_audioOn;
+        _btnAudio.Text = _audioOn ? "Audio: ON" : "Audio";
+        _btnAudio.BackColor = _audioOn ? Theme.Green : Theme.CardHi;
+        _btnAudio.ForeColor = _audioOn ? Theme.Input : Theme.Fg;
+        if (_audioOn)
+        {
+            try { _client?.SendAudioStart(); }
+            catch (Exception ex)
+            {
+                _status.Text = "audio start failed: " + ex.Message;
+                _audioOn = false;
+                _btnAudio.Text = "Audio";
+                _btnAudio.BackColor = Theme.CardHi;
+                _btnAudio.ForeColor = Theme.Fg;
+            }
+        }
+        else
+        {
+            try { _client?.SendAudioStop(); } catch { /* best effort */ }
+            StopAudioPlayback();
+        }
+    }
+
+    /// <summary>First audio header of a session: [u32 rate][u16 ch][u16 bits].
+    /// Builds the local playback device (16-bit PCM, shared, event-synced).
+    /// Runs on the client's recv thread — everything shared is lock-guarded.</summary>
+    void StartAudioPlayback(byte[] hdr)
+    {
+        if (!_audioOn || hdr.Length < 8) return;
+        lock (_audioLock)
+        {
+            if (_audioOut != null) return;
+            try
+            {
+                int rate = BitConverter.ToInt32(hdr, 0);
+                int ch = Math.Max(1, (int)BitConverter.ToUInt16(hdr, 4));
+                int bits = BitConverter.ToUInt16(hdr, 6);
+                WaveFormat fmt = new(rate, bits, ch);
+                // jitter buffer for the network leg: a hiccup drops packets,
+                // never stalls the sound card
+                BufferedWaveProvider bwp = new(fmt)
+                {
+                    BufferDuration = TimeSpan.FromMilliseconds(250),
+                    DiscardOnBufferOverflow = true,
+                };
+                WasapiOut wo = new(AudioClientShareMode.Shared, true, 100); // 100 ms target latency
+                wo.Init(bwp);
+                wo.Play();
+                _audioOut = wo;
+                _audioBuf = bwp;
+            }
+            catch (Exception ex)
+            {
+                Session.Log("audio playback init failed: " + ex.Message);
+                SafeInvoke(() => _status.Text = "audio: playback failed — " + ex.Message);
+            }
+        }
+    }
+
+    void FeedAudio(byte[] pcm)
+    {
+        if (!_audioOn) return;
+        lock (_audioLock)
+        {
+            try { _audioBuf?.AddSamples(pcm, 0, pcm.Length); }
+            catch { /* device hiccup — drop the chunk, the stream continues */ }
+        }
+    }
+
+    void StopAudioPlayback()
+    {
+        lock (_audioLock)
+        {
+            if (_audioOut == null) return;
+            try { _audioOut.Stop(); } catch { }
+            try { _audioOut.Dispose(); } catch { }
+            _audioOut = null;
+            _audioBuf = null;
+        }
     }
 
     (ushort x, ushort y) ToNormalized(Point p)
