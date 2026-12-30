@@ -130,6 +130,11 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
   either. The registered fix is the **WDK VS component**:
   `vs_installer.exe modify --add Component.Microsoft.Windows.DriverKit.BuildTools`
   (the same component the WDS `BuildEnvironment.ps1` probes via vswhere).
+  Installer pitfalls (learned the hard way): a lingering `VBCSCompiler.exe` /
+  MSBuild node trips the pre-check (**exit 8006, "VSProcessesRunning"**) — kill
+  them first; and `--passive`/`--quiet` must be launched **elevated from the
+  start** (**exit 5007** otherwise). `driverlab\add-wdk-component-admin.cmd`
+  self-elevates and handles both — double-click + one UAC approval.
 - **VDD repo** (`VirtualDrivers/Virtual-Display-Driver`, MIT): both drivers are
   MSBuild solutions using those same driver toolsets
   (`MttVDD.vcxproj` = UserMode, audio `Main.vcxproj` = KernelMode), so the same
