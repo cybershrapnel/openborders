@@ -11,6 +11,10 @@ namespace OpenBorders.Ui;
 public sealed class SetupForm : Form
 {
     readonly AppConfig _cfg;
+    readonly ComboBox _cmbAudioCapture = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    readonly ComboBox _cmbAudioPlayback = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    readonly List<string> _audioCaptureIds = new();
+    readonly List<string> _audioPlaybackIds = new();
 
     TextBox _txtName = null!;
     NumericUpDown _numId = null!;
@@ -40,7 +44,7 @@ public sealed class SetupForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(560, 1140);
+        ClientSize = new Size(560, 1188);
         AutoScroll = true; // short working area => scroll instead of hiding buttons
 
         BuildUi(cfg);
@@ -361,25 +365,43 @@ public sealed class SetupForm : Form
         // ---- card 4: diagnostics ----
         Panel card3 = Theme.CardPanel();
         card3.Location = new Point(24, 940);
-        card3.Size = new Size(512, 92);
+        card3.Size = new Size(512, 140);
         Controls.Add(card3);
 
-        card3.Controls.Add(Theme.SectionTitle("Diagnostics"));
+        card3.Controls.Add(Theme.SectionTitle("Grid audio & diagnostics"));
         ((Label)card3.Controls[0]).Location = new Point(16, 12);
 
         Button btnCfg = Theme.FlatButton("Open config folder");
-        btnCfg.Location = new Point(16, 42);
-        btnCfg.Size = new Size(160, 28);
+        btnCfg.Location = new Point(352, 8);
+        btnCfg.Size = new Size(144, 24);
         btnCfg.Click += (_, _) => OpenConfigFolder();
         card3.Controls.Add(btnCfg);
 
-        string cfgPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "OpenBorders", "config.json");
-        Label diagHint = Theme.HintLabel(cfgPath + "\nOpenBorders 2.0 · grid edition — layout: lines, L-shapes, corners.");
-        diagHint.Location = new Point(192, 42);
-        diagHint.Size = new Size(304, 36);
-        card3.Controls.Add(diagHint);
+        // Endpoint selection — the hook the signed virtual-audio-cable driver
+        // plugs into: once installed, its speaker endpoint shows up here and can
+        // be pinned as the grid-audio source (host) / destination (viewer).
+        Label lblAudioCap = Theme.FieldLabel("Stream my output from");
+        lblAudioCap.Location = new Point(16, 44);
+        card3.Controls.Add(lblAudioCap);
+        StyleEndpointCombo(_cmbAudioCapture);
+        _cmbAudioCapture.Location = new Point(192, 40);
+        _cmbAudioCapture.Size = new Size(304, 26);
+        FillEndpointCombo(_cmbAudioCapture, _audioCaptureIds, _cfg.AudioCaptureEndpointId);
+        card3.Controls.Add(_cmbAudioCapture);
+
+        Label lblAudioPlay = Theme.FieldLabel("Play grid audio to");
+        lblAudioPlay.Location = new Point(16, 76);
+        card3.Controls.Add(lblAudioPlay);
+        StyleEndpointCombo(_cmbAudioPlayback);
+        _cmbAudioPlayback.Location = new Point(192, 72);
+        _cmbAudioPlayback.Size = new Size(304, 26);
+        FillEndpointCombo(_cmbAudioPlayback, _audioPlaybackIds, _cfg.AudioPlaybackEndpointId);
+        card3.Controls.Add(_cmbAudioPlayback);
+
+        Label audioHint = Theme.HintLabel("Pin the OpenBorders virtual cable here once its driver is installed; \"System default\" follows the OS. Config lives in %APPDATA%\\OpenBorders.");
+        audioHint.Location = new Point(16, 104);
+        audioHint.Size = new Size(480, 32);
+        card3.Controls.Add(audioHint);
 
         // ---- error + action buttons ----
         _lblError = new Label
@@ -387,20 +409,20 @@ public sealed class SetupForm : Form
             AutoSize = true,
             ForeColor = Theme.RedSoft,
             Font = new Font("Segoe UI", 8.5f),
-            Location = new Point(24, 1044),
+            Location = new Point(24, 1092),
             MaximumSize = new Size(512, 0),
             UseMnemonic = false,
         };
         Controls.Add(_lblError);
 
         Button btnCancel = Theme.FlatButton("Run in tray");
-        btnCancel.Location = new Point(272, 1088);
+        btnCancel.Location = new Point(272, 1136);
         btnCancel.Size = new Size(120, 34);
         btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
 
         Button btnSave = Theme.AccentButton("Save && connect");
-        btnSave.Location = new Point(400, 1088);
+        btnSave.Location = new Point(400, 1136);
         btnSave.Size = new Size(136, 34);
         btnSave.Click += (_, _) => TrySave();
         Controls.Add(btnSave);
@@ -494,6 +516,38 @@ public sealed class SetupForm : Form
         catch { /* best effort */ }
     }
 
+    static void StyleEndpointCombo(ComboBox cmb)
+    {
+        cmb.DropDownStyle = ComboBoxStyle.DropDownList;
+        cmb.BackColor = Theme.Input;
+        cmb.ForeColor = Theme.Fg;
+        cmb.FlatStyle = FlatStyle.Flat;
+        cmb.Font = new Font("Segoe UI", 8.5f);
+    }
+
+    void FillEndpointCombo(ComboBox cmb, List<string> ids, string savedId)
+    {
+        cmb.Items.Clear();
+        ids.Clear();
+        ids.Add(""); // "System default" — follows the OS default render endpoint
+        cmb.Items.Add("System default");
+        try
+        {
+            foreach (AudioEndpoints.EndpointInfo e in AudioEndpoints.ListRender())
+            {
+                ids.Add(e.Id);
+                string tag = e.IsDefault ? " (default)" : AudioEndpoints.LooksVirtual(e.FriendlyName) ? " (virtual)" : "";
+                cmb.Items.Add(e.FriendlyName + tag);
+            }
+        }
+        catch { /* no audio endpoints — keep the default entry only */ }
+        int sel = ids.IndexOf(savedId);
+        cmb.SelectedIndex = sel >= 0 ? sel : 0;
+    }
+
+    static string SelectedEndpointId(List<string> ids, ComboBox cmb)
+        => cmb.SelectedIndex >= 0 && cmb.SelectedIndex < ids.Count ? ids[cmb.SelectedIndex] : "";
+
     private void TrySave()
     {
         _lblError.Text = "";
@@ -504,6 +558,8 @@ public sealed class SetupForm : Form
             Port = (int)_numPort.Value,
             Key = _txtKey.Text.Trim(),
             ShareClipboard = _chkClipboard.Checked,
+            AudioCaptureEndpointId = SelectedEndpointId(_audioCaptureIds, _cmbAudioCapture),
+            AudioPlaybackEndpointId = SelectedEndpointId(_audioPlaybackIds, _cmbAudioPlayback),
             FileDropDir = string.IsNullOrWhiteSpace(_txtDropDir.Text) ? null : _txtDropDir.Text.Trim(),
             FirstRun = false,
         };

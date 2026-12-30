@@ -429,7 +429,10 @@ public sealed class ScreenViewForm : Form
                     BufferDuration = TimeSpan.FromMilliseconds(250),
                     DiscardOnBufferOverflow = true,
                 };
-                WasapiOut wo = new(AudioClientShareMode.Shared, true, 100); // 100 ms target latency
+                MMDevice? outDev = AudioEndpoints.FindRender(_cfg.AudioPlaybackEndpointId);
+                WasapiOut wo = outDev != null
+                    ? new WasapiOut(outDev, AudioClientShareMode.Shared, true, 100)
+                    : new WasapiOut(AudioClientShareMode.Shared, true, 100); // 100 ms target latency
                 wo.Init(bwp);
                 wo.Play();
                 _audioOut = wo;

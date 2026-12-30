@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
+using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using OpenBorders.Core;
 using OpenBorders.Input;

@@ -1168,6 +1168,52 @@ public static class SelfTest
             {
                 Console.WriteLine("FAIL  step1: links never came up — cannot continue");
             }
+
+            // ---- step19: grid-audio endpoint selection (virtual-cable ready) ----
+            {
+                List<string> step19 = new();
+                List<AudioEndpoints.EndpointInfo> eps = new();
+                try { eps = AudioEndpoints.ListRender(); }
+                catch (Exception ex) { step19.Add("enumeration threw: " + ex.Message); }
+
+                if (step19.Count == 0 && eps.Count == 0)
+                {
+                    Console.WriteLine("SKIP  step19: audio endpoint wiring — no render endpoints on this machine");
+                }
+                else
+                {
+                    if (eps.Count > 0)
+                    {
+                        string firstId = eps[0].Id;
+                        // ids round-trip through the persisted config JSON
+                        AppConfig a19 = new()
+                        {
+                            MachineId = 19, MachineName = "SELFTEST-AUDIOEP", Key = "",
+                            FirstRun = false, SavePathOverride = TestConfigPath("audio-endpoints"),
+                        };
+                        a19.AudioCaptureEndpointId = firstId;
+                        a19.AudioPlaybackEndpointId = firstId;
+                        a19.Save();
+                        AppConfig? back = JsonSerializer.Deserialize<AppConfig>(
+                            File.ReadAllText(a19.SavePathOverride!));
+                        if (back == null) step19.Add("config did not deserialize");
+                        else
+                        {
+                            if (back.AudioCaptureEndpointId != firstId) step19.Add("capture id did not round-trip");
+                            if (back.AudioPlaybackEndpointId != firstId) step19.Add("playback id did not round-trip");
+                        }
+                        // saved id resolves to a live device; empty id means "follow the default"
+                        using (MMDevice? dev = AudioEndpoints.FindRender(firstId))
+                            if (dev == null) step19.Add("saved id did not resolve to a live endpoint");
+                        if (AudioEndpoints.FindRender("") != null) step19.Add("empty id must not resolve (default fallback)");
+                        if (!AudioEndpoints.LooksVirtual("Speakers (OpenBorders Cable)")) step19.Add("LooksVirtual missed cable naming");
+                    }
+                    Console.WriteLine((step19.Count == 0 ? "PASS" : "FAIL")
+                        + $"  step19: audio endpoint wiring ({eps.Count} render endpoints; ids round-trip + resolve)");
+                    if (step19.Count > 0)
+                        failures.Add("step19: audio endpoint wiring (" + string.Join("; ", step19) + ")");
+                }
+            }
         }
         catch (Exception ex)
         {

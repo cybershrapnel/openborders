@@ -80,6 +80,15 @@ public sealed class AppConfig
     /// <summary>The shared security key. Same value on every machine in the grid.</summary>
     public string Key { get; set; } = "";
     public bool ShareClipboard { get; set; } = true;
+    /// <summary>Render-endpoint id (MMDevice.ID) whose output this machine
+    /// streams to peers as grid audio. Empty = system default render endpoint.
+    /// When the OpenBorders virtual-audio-cable driver is installed, its
+    /// speaker endpoint can be pinned here so routed app audio rides the grid.</summary>
+    public string AudioCaptureEndpointId { get; set; } = "";
+    /// <summary>Render-endpoint id grid audio is played back on locally
+    /// (viewer side). Empty = system default. Can be the cable's speaker
+    /// endpoint or a physical output.</summary>
+    public string AudioPlaybackEndpointId { get; set; } = "";
     /// <summary>Where files dropped onto a remote screen land on THIS machine.
     /// Null/empty =&gt; %USERPROFILE%\Downloads\OpenBorders. Additive field:
     /// older configs simply omit it (WhenWritingNull).</summary>
