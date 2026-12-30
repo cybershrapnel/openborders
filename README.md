@@ -118,9 +118,13 @@ kernel-space virtual sound card on one machine; VBAN is their
 plaintext-UDP streaming protocol. Ours rides the grid-key-authenticated
 AES-GCM session, so audio is only ever as readable as the grid key.
 
-Listening-only for now: making OpenBorders appear as a real virtual
-audio *device* that apps render into needs a signed kernel driver —
-separate project, same bucket as true extended display.
+You also pick the endpoints: Settings → *Grid audio & diagnostics*
+pins which output this machine streams to the grid ("Stream my output
+from") and which output received audio plays back on ("Play grid audio
+to") — empty follows the OS default. A real virtual audio *device*
+that apps render into — our own signed OpenBorders cable — is in the
+driver pipeline (`docs/DRIVERS.md`); when it lands it shows up in
+those same combos, and any app routed into it rides the grid.
 
 The viewer also has a **Files…** button: a remote file browser for the
 connected peer's share root (its drop folder). See what's there, pick a
@@ -139,7 +143,9 @@ so no refresh timer is needed). Fewer encodes, less bandwidth, cooler
 laptops — and N viewers on one monitor cost the host one capture, not N.
 
 True OS-level "extended display" (the peer showing up as a real monitor)
-needs an IddCx virtual-display driver — a separate project.
+needs an IddCx virtual-display driver — that build is underway,
+clean-room from MIT-licensed sources (Microsoft's IddCx sample +
+VirtualDrivers), with plan and status in `docs/DRIVERS.md`.
 
 ### Focus lock, warp zones & remote Ctrl+Alt+Del
 
@@ -229,6 +235,7 @@ input hooks off, real message pump) and verifies the whole stack:
 | 16 | Focus lock: cycling pins input grid-wide, handoffs + directed requests blocked while locked, unlock re-arms |
 | 17 | Warp zones: per-side band gating (along-edge %), landing modes (mirror/center/custom), config JSON round-trip |
 | 18 | SAS/UAC plumbing: secure-desktop probe, viewer CAD button → cmd 12 → host relay, helper-service listener graceful when absent |
+| 19 | Grid-audio endpoint wiring: render-endpoint enumeration, persisted id round-trip, live device resolve — the virtual-cable hook |
 
 Steps 8–11 run **before** the mesh (pure logic + loopback UDP) and every
 test config writes to a temp dir — the self-test can never touch your real
