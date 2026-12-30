@@ -109,6 +109,7 @@ public sealed class Session : IInputSink
         // this machine's monitors to key-holding peers. Separate socket on
         // purpose — video must never share the mesh link with input traffic.
         _screenServer = new ScreenServer(_cfg);
+        _screenServer.FileDropDirectory = string.IsNullOrWhiteSpace(_cfg.FileDropDir) ? null : _cfg.FileDropDir.Trim();
         _screenServer.StatusMessage += msg => Log(msg);
         try { _screenServer.Start(); }
         catch (Exception ex) { Log($"screen server failed to start: {ex.Message}"); }

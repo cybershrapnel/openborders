@@ -53,7 +53,7 @@ class header.
 |---|---|---|
 | `Program` | `Program.cs` | entry; `--selftest`; single-instance mutex per port; first-run → wizard; else tray; best-effort firewall rules (TCP grid port + screen sideband + UDP 15201) at startup |
 | `TrayApp` | `Ui/TrayApp.cs` | notify icon, menu (status, switch-to, All-mode, clipboard toggle, **Pair new PC / Join a PC / Rotate key / Virtual screens**, setup, exit); 1 s UI refresh; file-drop result tray balloons (queue + timer drain keeps ShowBalloonTip on the UI thread); rebuilds Session on config save |
-| `SetupForm` | `Ui/SetupForm.cs` | dark settings page: this machine (name/id/port/key/clipboard) + diagnostics; neighbor placement lives on the matrix hub; validates via `AppConfig.Validate()` |
+| `SetupForm` | `Ui/SetupForm.cs` | dark settings page: this machine (name/id/port/key/clipboard/**incoming-files folder**) + diagnostics; neighbor placement lives on the matrix hub; validates via `AppConfig.Validate()` |
 | `PairHostForm` | `Ui/PairHostForm.cs` | v2: opens the time-boxed pairing window (optional key rotation first), live joiner list |
 | `PairJoinForm` | `Ui/PairJoinForm.cs` | v2: scan for pairing windows on the LAN, join one (installs key + neighbor slot) |
 | `MatrixPanel` | `Ui/MatrixPanel.cs` | 5×3 grid hub: this PC's real monitor layout in the center cell; neighbor chips draggable to any cell (drop-on-occupied swaps); double-click = jump focus / pair there |

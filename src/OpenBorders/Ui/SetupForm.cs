@@ -16,6 +16,7 @@ public sealed class SetupForm : Form
     NumericUpDown _numId = null!;
     NumericUpDown _numPort = null!;
     TextBox _txtKey = null!;
+    TextBox _txtDropDir = null!;
     Button _btnShowKey = null!;
     Button _btnCopy = null!;
     CheckBox _chkClipboard = null!;
@@ -35,7 +36,7 @@ public sealed class SetupForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(560, 616);
+        ClientSize = new Size(560, 716);
 
         BuildUi(cfg);
 
@@ -155,9 +156,42 @@ public sealed class SetupForm : Form
         };
         card2.Controls.Add(_chkClipboard);
 
-        // ---- card 3: diagnostics ----
+        // ---- card 3: incoming files ----
+        Panel cardDrop = Theme.CardPanel();
+        cardDrop.Location = new Point(24, 412);
+        cardDrop.Size = new Size(512, 96);
+        Controls.Add(cardDrop);
+
+        cardDrop.Controls.Add(Theme.SectionTitle("Incoming files"));
+        ((Label)cardDrop.Controls[0]).Location = new Point(16, 12);
+
+        Label dropHint = Theme.HintLabel("Files dropped onto a remote screen land here (empty = Downloads\\OpenBorders):");
+        dropHint.Location = new Point(16, 38);
+        dropHint.Size = new Size(480, 16);
+        cardDrop.Controls.Add(dropHint);
+
+        _txtDropDir = Theme.DarkTextBox();
+        _txtDropDir.Text = cfg.FileDropDir ?? "";
+        _txtDropDir.Location = new Point(16, 58);
+        _txtDropDir.Size = new Size(340, 26);
+        cardDrop.Controls.Add(_txtDropDir);
+
+        Button btnBrowse = Theme.FlatButton("Browse…");
+        btnBrowse.Location = new Point(364, 57);
+        btnBrowse.Size = new Size(92, 28);
+        btnBrowse.Click += (_, _) =>
+        {
+            using FolderBrowserDialog dlg = new();
+            dlg.Description = "Choose where dropped files land";
+            string cur = _txtDropDir.Text.Trim();
+            if (cur.Length > 0 && Directory.Exists(cur)) dlg.SelectedPath = cur;
+            if (dlg.ShowDialog(cardDrop) == DialogResult.OK) _txtDropDir.Text = dlg.SelectedPath;
+        };
+        cardDrop.Controls.Add(btnBrowse);
+
+        // ---- card 4: diagnostics ----
         Panel card3 = Theme.CardPanel();
-        card3.Location = new Point(24, 412);
+        card3.Location = new Point(24, 520);
         card3.Size = new Size(512, 92);
         Controls.Add(card3);
 
@@ -184,20 +218,20 @@ public sealed class SetupForm : Form
             AutoSize = true,
             ForeColor = Theme.RedSoft,
             Font = new Font("Segoe UI", 8.5f),
-            Location = new Point(24, 516),
+            Location = new Point(24, 624),
             MaximumSize = new Size(512, 0),
             UseMnemonic = false,
         };
         Controls.Add(_lblError);
 
         Button btnCancel = Theme.FlatButton("Run in tray");
-        btnCancel.Location = new Point(272, 560);
+        btnCancel.Location = new Point(272, 668);
         btnCancel.Size = new Size(120, 34);
         btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
 
         Button btnSave = Theme.AccentButton("Save && connect");
-        btnSave.Location = new Point(400, 560);
+        btnSave.Location = new Point(400, 668);
         btnSave.Size = new Size(136, 34);
         btnSave.Click += (_, _) => TrySave();
         Controls.Add(btnSave);
@@ -236,6 +270,7 @@ public sealed class SetupForm : Form
             Port = (int)_numPort.Value,
             Key = _txtKey.Text.Trim(),
             ShareClipboard = _chkClipboard.Checked,
+            FileDropDir = string.IsNullOrWhiteSpace(_txtDropDir.Text) ? null : _txtDropDir.Text.Trim(),
             FirstRun = false,
         };
         // The grid (neighbors + cells) is edited in the hub matrix — carry it over.

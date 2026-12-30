@@ -80,6 +80,10 @@ public sealed class AppConfig
     /// <summary>The shared security key. Same value on every machine in the grid.</summary>
     public string Key { get; set; } = "";
     public bool ShareClipboard { get; set; } = true;
+    /// <summary>Where files dropped onto a remote screen land on THIS machine.
+    /// Null/empty =&gt; %USERPROFILE%\Downloads\OpenBorders. Additive field:
+    /// older configs simply omit it (WhenWritingNull).</summary>
+    public string? FileDropDir { get; set; }
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 
