@@ -296,6 +296,10 @@ public sealed class ScreenClient : IDisposable
     /// <summary>Turn the peer's output audio OFF (cmd kind 9).</summary>
     public void SendAudioStop() => SendCmd(new byte[] { 9 });
 
+    /// <summary>Ask the host to raise Ctrl+Alt+Del (SAS). The host needs the
+    /// OpenBorders.Sas helper service installed (Setup → Secure desktop).</summary>
+    public void SendCad() => SendCmd(new byte[] { 12 });
+
     // ---- remote file browser (pull files FROM the peer) ----
 
     /// <summary>Ask the peer for its share-root listing (JSON: [{n,s,t}]).

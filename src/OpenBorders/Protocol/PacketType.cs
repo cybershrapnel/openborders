@@ -37,6 +37,10 @@ public enum PacketType : ushort
                             //   key). Receiver saves it, acks, restarts its mesh.
     KeyAck = 19,            // v2: "I have the new key" (rotator logs coverage;
                             //   peers that never ack must re-pair).
+    FocusLock = 20,         // v2.1: grid-wide focus lock. PData = target machine
+                            //   id (0 = unlock); Src = issuer. While locked, every
+                            //   edge/chain handoff is suspended and all input
+                            //   routes to the target (Session.ApplyFocusLock).
 }
 
 public static class MachineIds

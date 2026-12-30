@@ -59,6 +59,10 @@ public sealed class Session : IInputSink
     private bool _cursorParked;
     private bool _relayParking;            // set when a chaining grant is in flight
 
+    // ---- focus lock (v2.1): grid-wide input pin ----
+    private uint _lockTarget;              // 0 = unlocked; else machine id owning ALL input
+    private uint _lockIssuer;              // who set the current lock (0 = local/cleared)
+
     // ---- multi-monitor topology (v2) ----
     private List<MonitorRect> _myMonitors = new();                 // my layout, wire order
     private readonly Dictionary<uint, List<MonitorRect>> _peerTopology = new(); // peer id -> their published layout
@@ -111,6 +115,8 @@ public sealed class Session : IInputSink
         _screenServer = new ScreenServer(_cfg);
         _screenServer.FileDropDirectory = string.IsNullOrWhiteSpace(_cfg.FileDropDir) ? null : _cfg.FileDropDir.Trim();
         _screenServer.StatusMessage += msg => Log(msg);
+        _screenServer.CadRequested += HandleCadRequest;
+        _screenServer.SecureDesktopChanged += _ => StatusChanged?.Invoke();
         try { _screenServer.Start(); }
         catch (Exception ex) { Log($"screen server failed to start: {ex.Message}"); }
 
@@ -136,6 +142,16 @@ public sealed class Session : IInputSink
         try { _mesh?.Dispose(); } catch { }
         try { _screenServer?.Dispose(); } catch { }
         _screenServer = null;
+    }
+
+    /// <summary>A viewer asked this machine to raise Ctrl+Alt+Del. SendSAS is
+    /// only honored from a service process — hand off to the optional
+    /// OpenBorders.Sas helper (Setup → Secure desktop installs it).</summary>
+    void HandleCadRequest()
+    {
+        Log("CAD requested by viewer — asking the SAS helper service");
+        string resp = SasClient.SendCommand("CAD");
+        Log("SAS helper reply: " + resp);
     }
 
     // ------------------------------------------------------------------
@@ -268,6 +284,12 @@ public sealed class Session : IInputSink
             case HotkeyAction.TakeBackAndLock:
                 HandleTakeBackAndLock();
                 break;
+            case HotkeyAction.ToggleFocusLock:
+                ToggleFocusLockFromUi();
+                break;
+            case HotkeyAction.CycleFocusLock:
+                CycleFocusLockFromUi();
+                break;
         }
     }
 
@@ -289,6 +311,7 @@ public sealed class Session : IInputSink
             case PacketType.Topology: HandleTopology(p); break;
             case PacketType.KeyRotation: HandleKeyRotation(p); break;
             case PacketType.KeyAck: Log($"machine {p.Src} confirmed the new security key"); break;
+            case PacketType.FocusLock: HandleFocusLock(p); break;
             case PacketType.Bye:
                 // Peer going away: if it was driving me, take back control.
                 lock (_stateLock)
@@ -400,6 +423,14 @@ public sealed class Session : IInputSink
             InjectedMouse?.Invoke(MouseEvents.Move | MouseEvents.Absolute, normX, normY);
             _lastLocalX = landX;
             _lastLocalY = landY;
+
+            // I just took focus — if I was being driven, that relationship
+            // ends here. Directed switches to a currently-driven neighbor
+            // (hub chip jump-focus, focus-lock re-arm) used to strand a stale
+            // _controlledBy: the new owner would keep suppressing its own
+            // input and forwarding it to the old driver (double-drive).
+            _controlledBy = 0;
+            _lastForwardX = -1; // re-seed delta base
 
             // Arm hysteresis so the landing edge doesn't instantly re-trigger.
             ArmHysteresisForLanding(landX, landY);
@@ -524,6 +555,7 @@ public sealed class Session : IInputSink
 
     private void TryEdgeHandoff(int x, int y, int lastX, int lastY)
     {
+        if (_lockTarget != 0) return; // focus locked grid-wide: no handoffs in or out
         long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
         if (now - _lastHandoffMs < 250) return; // debounce
 
@@ -561,6 +593,12 @@ public sealed class Session : IInputSink
         if (side == null) return;
         NeighborSide s = side.Value;
         if (s == _suppressSide) return; // hysteresis
+
+        // Warp zone (v2.1): when this side has an enabled zone, the cursor may
+        // only cross INSIDE the band; elsewhere the edge is a hard stop.
+        WarpZone? zone = _cfg.ZoneFor(s);
+        if (zone != null && !WarpZoneLogic.InZone(zone, s, x, y, d.left, d.top, d.right, d.bottom))
+            return;
 
         NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, s);
         if (neighbor == null) return; // no machine in that direction
@@ -603,6 +641,7 @@ public sealed class Session : IInputSink
             default: // Up
                 ratioY = 65000; ratioX = (int)((long)(x - refLeft) * 65535 / refW); break;
         }
+        if (zone != null) WarpZoneLogic.ApplyLanding(zone, ref ratioX, ref ratioY);
         int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, s, myMon);
 
         _lastHandoffMs = now;
@@ -627,6 +666,7 @@ public sealed class Session : IInputSink
         lock (_stateLock)
         {
             if (_allMode) return;
+            if (_lockTarget != 0) return; // focus locked: chain handoffs suspended
             if (!Native.GetCursorPos(out Native.POINT pt)) return;
             Native.RECT d = Native.GetVirtualDesktopBounds();
 
@@ -639,6 +679,10 @@ public sealed class Session : IInputSink
             NeighborSide side = sideOpt.Value; // explicit local — flow analysis
             // does not reliably narrow the compared nullable below.
             if (side == _suppressSide) return;
+
+            WarpZone? zone = _cfg.ZoneFor(side);
+            if (zone != null && !WarpZoneLogic.InZone(zone, side, pt.x, pt.y, d.left, d.top, d.right, d.bottom))
+                return; // outside this side's warp band — hold the chain
 
             NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, side);
             if (neighbor == null || neighbor.MachineId == _cfg.MachineId) return;
@@ -666,6 +710,7 @@ public sealed class Session : IInputSink
                 case NeighborSide.Down: ratioY = 512; ratioX = (int)((long)(pt.x - refLeft) * 65535 / refW); break;
                 default: ratioY = 65000; ratioX = (int)((long)(pt.x - refLeft) * 65535 / refW); break;
             }
+            if (zone != null) WarpZoneLogic.ApplyLanding(zone, ref ratioX, ref ratioY);
             int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, side, myMon);
 
             _suppressSide = side;
@@ -690,8 +735,24 @@ public sealed class Session : IInputSink
 
     /// <summary>Ask a neighbor to take input focus (hotkeys, tray menu, self-test).
     /// This machine yields: it stops driving anyone, the neighbor lands its cursor
-    /// mid-screen, and this machine becomes driven by the neighbor.</summary>
+    /// mid-screen, and this machine becomes driven by the neighbor.
+    /// Ignored while the grid is focus-locked (Ctrl+Alt+L unlocks).</summary>
     public void RequestFocusTo(uint neighborId)
+    {
+        lock (_stateLock)
+        {
+            if (_lockTarget != 0)
+            {
+                Log($"focus request to machine {neighborId} ignored — grid is focus-locked (Ctrl+Alt+L unlocks)");
+                return;
+            }
+            RequestFocusToCore(neighborId);
+        }
+    }
+
+    /// <summary>Ungated core of RequestFocusTo — the focus-lock machinery
+    /// routes input through here while the grid is locked.</summary>
+    private void RequestFocusToCore(uint neighborId)
     {
         if (neighborId == _cfg.MachineId) return;
         lock (_stateLock)
@@ -714,6 +775,117 @@ public sealed class Session : IInputSink
             }
             SendFocusGrant(neighborId, 32768, 32768, landMon);
             Log($"requesting focus from machine {neighborId}");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Focus lock (v2.1): pin ALL grid input to one machine
+    // ------------------------------------------------------------------
+
+    /// <summary>Machine the grid input is locked to (0 = unlocked).</summary>
+    public uint FocusLockedTo
+    {
+        get { lock (_stateLock) return _lockTarget; }
+    }
+
+    /// <summary>Who set the current lock (0 = local / cleared).</summary>
+    public uint FocusLockIssuer
+    {
+        get { lock (_stateLock) return _lockIssuer; }
+    }
+
+    /// <summary>Ctrl+Alt+L / tray: lock focus to THIS machine, or unlock when
+    /// it is already locked here. Broadcasts FocusLock and applies locally.</summary>
+    public void ToggleFocusLockFromUi()
+    {
+        lock (_stateLock)
+        {
+            if (_lockTarget == _cfg.MachineId) BroadcastFocusLock(0);
+            else BroadcastFocusLock(_cfg.MachineId);
+        }
+    }
+
+    /// <summary>Ctrl+Alt+Shift+L / tray: move the lock to the next machine in
+    /// the grid (this PC first, then configured neighbors by id, wrapping).</summary>
+    public void CycleFocusLockFromUi()
+    {
+        List<uint> order = new() { _cfg.MachineId };
+        foreach (NeighborConfig n in _cfg.Neighbors
+                     .Where(n => n.IsConfigured && n.MachineId != _cfg.MachineId)
+                     .OrderBy(n => n.MachineId))
+            order.Add(n.MachineId);
+        if (order.Count < 2)
+        {
+            Log("focus-lock cycle: no other machines in the grid — use Ctrl+Alt+L");
+            return;
+        }
+        lock (_stateLock)
+        {
+            int idx = order.IndexOf(_lockTarget);
+            BroadcastFocusLock(order[(idx + 1) % order.Count]);
+        }
+    }
+
+    /// <summary>Broadcast + locally apply a focus-lock state. Callers hold
+    /// _stateLock (Monitor is reentrant, so the nested locks below are safe).</summary>
+    private void BroadcastFocusLock(uint targetId)
+    {
+        if (_mesh != null)
+        {
+            try
+            {
+                Packet p = Packet.Create(PacketType.FocusLock, _cfg.MachineId, MachineIds.All);
+                p.PData = (int)targetId;
+                p.OwnerId = _cfg.MachineId;
+                _mesh.SendToAll(p);
+            }
+            catch (Exception ex) { Log($"focus-lock broadcast failed: {ex.Message}"); }
+        }
+        ApplyFocusLock(targetId, _cfg.MachineId);
+        Log(targetId == 0
+            ? "focus lock: OFF (handoffs re-armed)"
+            : targetId == _cfg.MachineId
+                ? $"focus lock: ON — input pinned to THIS machine ({_cfg.MachineId})"
+                : $"focus lock: ON — input pinned to machine {targetId} (set by {_cfg.MachineId})");
+        StatusChanged?.Invoke();
+    }
+
+    private void HandleFocusLock(Packet p)
+    {
+        ApplyFocusLock((uint)p.PData, p.Src);
+        StatusChanged?.Invoke();
+    }
+
+    /// <summary>Apply a grid-wide focus-lock state (0 = unlock). The lock
+    /// target owns input; every other machine routes its local input to the
+    /// target and ALL handoffs stay suspended until unlock. Idempotent — the
+    /// issuer applies it directly, peers apply it from the broadcast.</summary>
+    private void ApplyFocusLock(uint target, uint issuer)
+    {
+        lock (_stateLock)
+        {
+            _lockTarget = target;
+            _lockIssuer = target == 0 ? 0 : issuer;
+
+            if (target == 0) return; // unlock: focus stays put, handoffs re-arm
+
+            if (target == _cfg.MachineId)
+            {
+                // I am the lock target: I own input. If I was driven, take back.
+                if (_controlledBy != 0)
+                {
+                    TrySend(Packet.Create(PacketType.Yield, _cfg.MachineId, _controlledBy), _controlledBy);
+                    _controlledBy = 0;
+                    _lastForwardX = -1;
+                    UnparkCursorLocked();
+                }
+            }
+            else if (_controlledBy != target && !_allMode)
+            {
+                // Route my input to the target (yields first if someone else
+                // drives me). No-op when already driven by the target.
+                RequestFocusToCore(target);
+            }
         }
     }
 
@@ -1094,6 +1266,10 @@ public sealed class Session : IInputSink
     {
         lock (_stateLock)
         {
+            if (_lockTarget != 0)
+                return _lockTarget == _cfg.MachineId
+                    ? "Focus LOCKED here — Ctrl+Alt+L unlocks"
+                    : $"Focus locked to machine {_lockTarget}";
             if (_allMode)
                 return _allHost == _cfg.MachineId ? "ALL mode (host)" : $"ALL mode (peer of {_allHost})";
             if (_controlledBy != 0) return $"Controlled by machine {_controlledBy}";

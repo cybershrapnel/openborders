@@ -82,6 +82,20 @@ public sealed class ScreenServer : IDisposable
     /// <summary>Fires for every injected input event (diagnostics + self-test).</summary>
     public event Action<string>? InputInjected;
 
+    /// <summary>Fires when a viewer asks this machine to raise Ctrl+Alt+Del
+    /// (the optional OpenBorders.Sas helper service does the actual SendSAS —
+    /// it is the only context Windows honors it from).</summary>
+    public event Action? CadRequested;
+
+    /// <summary>Fires when the secure (Winlogon) desktop takes / releases
+    /// input on THIS machine (Ctrl+Alt+Del, UAC, logon screen).</summary>
+    public event Action<bool>? SecureDesktopChanged;
+
+    volatile bool _secureDesktop;
+
+    /// <summary>True while the secure (Winlogon) desktop owns input here.</summary>
+    public bool OnSecureDesktop => _secureDesktop;
+
     /// <summary>Where dropped files land. Null =&gt; %USERPROFILE%\Downloads\OpenBorders.
     /// Self-test overrides this to a temp dir so it never touches the real
     /// Downloads folder.</summary>
@@ -100,7 +114,30 @@ public sealed class ScreenServer : IDisposable
         _listener.Server.ExclusiveAddressUse = false;
         _listener.Start();
         Task.Run(AcceptLoop);
+        _ = Task.Run(() => SecureDesktopLoop(_cts.Token));
         StatusMessage?.Invoke($"screen server listening on port {PortFor(_cfg.Port)}");
+    }
+
+    /// <summary>Poll the input desktop 1×/s: the secure (Winlogon) desktop
+    /// means capture/injection are paused machine-wide until it releases.</summary>
+    void SecureDesktopLoop(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            bool secure;
+            try { secure = Native.IsOnSecureDesktop(); }
+            catch { secure = false; }
+            if (secure != _secureDesktop)
+            {
+                _secureDesktop = secure;
+                StatusMessage?.Invoke(secure
+                    ? "⚠ secure desktop ACTIVE — Ctrl+Alt+Del / UAC / logon; capture and injection paused"
+                    : "secure desktop released — normal desktop restored");
+                SecureDesktopChanged?.Invoke(secure);
+            }
+            try { ct.WaitHandle.WaitOne(1000); }
+            catch { return; }
+        }
     }
 
     void AcceptLoop()
@@ -201,6 +238,7 @@ public sealed class ScreenServer : IDisposable
                     continue;
                 }
                 if (kind == 9) { audioCts?.Cancel(); audioCts = null; continue; } // stop audio
+                if (kind == 12) { CadRequested?.Invoke(); continue; } // viewer asked for Ctrl+Alt+Del
                 if (kind == 10) { SendFileList(ns, sendLock); continue; } // file browser: list the share root
                 if (kind == 11 && cmd.Length >= 5) // file fetch: [11][u32 nameLen][name]
                 {

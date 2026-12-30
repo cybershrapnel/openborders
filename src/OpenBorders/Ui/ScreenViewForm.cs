@@ -38,6 +38,7 @@ public sealed class ScreenViewForm : Form
     readonly Button _btnControl;
     readonly Button _btnAudio;
     readonly Button _btnFiles;
+    readonly Button _btnCad;
     readonly Label _status = new()
     {
         AutoSize = false,
@@ -107,6 +108,10 @@ public sealed class ScreenViewForm : Form
         _btnFiles.Size = new Size(84, 28);
         _btnFiles.Click += (_, _) => OpenFileBrowser();
 
+        _btnCad = Theme.FlatButton("CAD");
+        _btnCad.Size = new Size(64, 28);
+        _btnCad.Click += (_, _) => SendCadToHost();
+
         _cmbMachine.BackColor = Theme.Input;
         _cmbMachine.ForeColor = Theme.Fg;
         _cmbMonitor.BackColor = Theme.Input;
@@ -123,6 +128,7 @@ public sealed class ScreenViewForm : Form
         _topBar.Controls.Add(_btnControl);
         _topBar.Controls.Add(_btnAudio);
         _topBar.Controls.Add(_btnFiles);
+        _topBar.Controls.Add(_btnCad);
 
         // Control (phase 2): while enabled, mouse/keyboard on the picture are
         // forwarded to the peer and injected there.
@@ -457,6 +463,17 @@ public sealed class ScreenViewForm : Form
             _audioOut = null;
             _audioBuf = null;
         }
+    }
+
+    void SendCadToHost()
+    {
+        if (_client == null || !_connected) { _status.Text = "connect to a machine first"; return; }
+        try
+        {
+            _client.SendCad();
+            _status.Text = "Ctrl+Alt+Del sent — the host shows its secure desktop (host needs the SAS helper service installed)";
+        }
+        catch (Exception ex) { _status.Text = "CAD failed: " + ex.Message; }
     }
 
     /// <summary>Remote file browser: list + pull files from the connected

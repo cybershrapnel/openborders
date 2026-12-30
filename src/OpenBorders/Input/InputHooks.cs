@@ -46,6 +46,8 @@ public enum HotkeyAction
     ToggleSettings,     // Ctrl+Alt+S
     Quit,               // Ctrl+Alt+Q
     TakeBackAndLock,    // Win+L while driven: regain focus, then lock locally
+    ToggleFocusLock,    // Ctrl+Alt+L: lock focus to this PC (or unlock)
+    CycleFocusLock,     // Ctrl+Alt+Shift+L: move the lock to the next machine
 }
 
 /// <summary>
@@ -262,7 +264,12 @@ public static class InputHooks
             bool ctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
             bool alt = (Native.GetAsyncKeyState(0x12) & 0x8000) != 0;
             bool win = (Native.GetAsyncKeyState(0x5B) & 0x8000) != 0 || (Native.GetAsyncKeyState(0x5C) & 0x8000) != 0;
+            bool shift = (Native.GetAsyncKeyState(0x10) & 0x8000) != 0;
 
+            if (ctrl && alt && shift && vk == 0x4C) // Ctrl+Alt+Shift+L: cycle lock target
+                return HotkeyAction.CycleFocusLock;
+            if (ctrl && alt && !shift && vk == 0x4C) // Ctrl+Alt+L: lock here / unlock
+                return HotkeyAction.ToggleFocusLock;
             if (ctrl && alt && vk is >= 0x70 and <= 0x73) // Ctrl+Alt+F1..F4
                 return HotkeyAction.SwitchToNeighbor;
             if (ctrl && alt && vk == 0x53) // Ctrl+Alt+S: settings

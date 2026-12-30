@@ -133,6 +133,39 @@ laptops — and N viewers on one monitor cost the host one capture, not N.
 True OS-level "extended display" (the peer showing up as a real monitor)
 needs an IddCx virtual-display driver — a separate project.
 
+### Focus lock, warp zones & remote Ctrl+Alt+Del
+
+**Focus lock** pins keyboard + mouse to one machine grid-wide — no
+accidental edge wanderings, no stray handoffs mid-typing. `Ctrl+Alt+L`
+locks to this PC (press again to unlock); `Ctrl+Alt+Shift+L` cycles the
+lock to the next PC (self → neighbors, wrapping). The tray tooltip and
+menu always show the state ("Focus LOCKED here" / "Focus locked to
+machine N") and two menu items toggle it with a click. While locked, edge
+handoffs and directed switches are simply ignored until you unlock — the
+lock is transient and never persisted.
+
+**Warp zones** turn edges from always-on doors into gated ones:
+configure a band per side (e.g. "cross Right only between 40–60% of its
+height") and the cursor treats the rest of that edge as a hard wall.
+Each zone also picks its landing: mirror the cursor's position, center
+on the target's screen, or aim at a custom X%/Y% — a warp zone is a
+portal at exact coordinates. Settings → warp zones; per-edge on this
+machine, and the grid layout (hub matrix) decides which neighbor an edge
+reaches.
+
+**Remote Ctrl+Alt+Del / UAC.** Windows only honors `SendSAS` (the
+Ctrl+Alt+Del screen) from a service process, so the viewer's new **CAD**
+button relays the request to an optional helper: Settings → "Secure
+desktop" → **Install helper service…** (one UAC click — it installs
+`OpenBorders.Svc.exe` as a SYSTEM service and sets the
+`SoftwareSASGeneration` policy bit). The host then raises its own secure
+desktop from any viewer. The same card can move UAC prompts off the
+secure desktop and onto the normal one, where a remote viewer can
+actually see and click them; the tray also shows a ⚠ while a peer's
+secure desktop is up (screen capture and injection can't reach it).
+Without the helper everything else works exactly as before — the CAD
+button just reports that the helper isn't installed.
+
 Port **15200** was chosen deliberately: the real MWB uses 15100/15101, so both
 apps can run side by side during the transition.
 
@@ -186,6 +219,9 @@ input hooks off, real message pump) and verifies the whole stack:
 | 13 | Grid audio: host WASAPI loopback → normalized 16-bit stereo PCM → viewer (local tone guarantees signal on idle endpoints) |
 | 14 | Remote file browser: share-root listing, fetch byte-identity through SHA-256 + disk write, traversal refusal |
 | 15 | Screen perf: tile differ (skip static, exact dirty rects, merge), delta compositing (JPEG-tolerant inside the rect, byte-exact outside), capture skip→delta→keyframe decisions on synthetic frames |
+| 16 | Focus lock: cycling pins input grid-wide, handoffs + directed requests blocked while locked, unlock re-arms |
+| 17 | Warp zones: per-side band gating (along-edge %), landing modes (mirror/center/custom), config JSON round-trip |
+| 18 | SAS/UAC plumbing: secure-desktop probe, viewer CAD button → cmd 12 → host relay, helper-service listener graceful when absent |
 
 Steps 8–11 run **before** the mesh (pure logic + loopback UDP) and every
 test config writes to a temp dir — the self-test can never touch your real
@@ -201,6 +237,7 @@ dependency, ALL-mode peer lockout, stuck key-UP events in ALL mode). See
 ```
 openborders/
 ├── OpenBorders.exe              # ready-to-run self-contained build (win-x64)
+├── OpenBorders.Svc.exe          # OPTIONAL SAS/UAC helper service — deploy next to OpenBorders.exe
 ├── README.md                    # this file
 ├── docs/
 │   ├── ARCHITECTURE.md          # components, threading, focus state machine
@@ -212,13 +249,14 @@ openborders/
 │       ├── mwb-main/            #   MouseWithoutBorders.exe (~18.9k lines C#)
 │       ├── mwb-helper/          #   MouseWithoutBordersHelper.exe
 │       └── mwb-svc/             #   MouseWithoutBordersSvc.exe
+├── src/OpenBorders.Svc/         # optional SYSTEM helper service (CAD / UAC desktop policy), separate exe
 └── src/OpenBorders/
     ├── OpenBorders.csproj       # net10.0-windows, WinForms, x64
     ├── Program.cs               # entry: --selftest | tray app | first-run wizard | firewall rules
-    ├── SelfTest.cs              # two-session end-to-end test + steps 8-11
-    ├── Protocol/                # PacketType, Packet (24B header, v2 types 17-19), CryptoSession (AES-GCM)
+    ├── SelfTest.cs              # two-session end-to-end test + steps 8-18
+    ├── Protocol/                # PacketType, Packet (24B header, v2 types 17-20), CryptoSession (AES-GCM)
     ├── Net/                     # PeerLink (one TCP peer), Mesh (listener + dialing), ScreenServer + ScreenClient (virtual-screens sideband)
-    ├── Core/                    # Session (the brain), AppConfig (JSON config), ClipboardSync, PairingManager (LAN pairing + key wrap)
+    ├── Core/                    # Session (the brain), AppConfig (JSON config), ClipboardSync, PairingManager (LAN pairing + key wrap), WarpZone (edge bands), SasClient (helper-service client)
     ├── Input/                   # Native (SendInput/Win32), Injector, InputHooks (LL hooks), MonitorTopology (v2 layouts + landing)
     └── Ui/                      # MatrixPanel (5×3 grid hub), SetupForm (dark settings), ScreenViewForm (virtual screens), TrayApp, PairHostForm + PairJoinForm, Theme
 ```
@@ -236,13 +274,14 @@ openborders/
 | Live screen view of a paired PC | ✗ | ✓ **virtual screens** (encrypted sideband, ~20 fps, view + click-to-control + file drop) |
 | All-PC mode (Ctrl×4) | ✓ | ✓ |
 | Hotkeys Ctrl+Alt+F1..F4 / S / Q, Win+L take-back | partial | ✓ |
+| Focus lock + warp zones (v2.1) | ✗ | ✓ |
 | Clipboard sync (text + image) | ✓ + drag-drop relay | ✓ text + image, **event-driven** (~40 ms); **file relay** = drag files onto a viewed screen (SHA-256 verified → Downloads\OpenBorders) |
-| Ctrl+Alt+Del / SAS routing | ✓ (via service) | ✗ (needs a service; see MODDING.md) |
+| Ctrl+Alt+Del / SAS routing | ✓ (via service) | ✓ (optional `OpenBorders.Svc` helper) |
 | Config storage | registry | JSON file (backupable/diffable, `.bak` on every save) |
 | Wire protocol | 32/64B fixed records | 24B header + GCM, versioned (v2: topology/rotation/pairing) |
 | Elevation-aware input | ✓ (helper svc) | ✗ (runs at user level) |
 
-Deliberate non-goals for v2: drag-drop file relay, SAS/Ctrl+Alt+Del, per-user
+Deliberate non-goals for v2: per-user
 certificates (the shared passphrase is the trust root, same as MWB — pairing
 just makes distributing it painless).
 

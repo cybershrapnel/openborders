@@ -51,7 +51,12 @@ tail "$APPDATA/OpenBorders/openborders.log"
 
 ### Add a new packet type
 1. `Protocol/PacketType.cs`: append at the end (never renumber).
-2. `Protocol/Packet.cs`: add fields + `BuildPayload`/`ParsePayload` cases.
+2. `Protocol/Packet.cs`: add fields + `BuildPayload`/`ParsePayload` cases —
+   **both**. Both switches default to an empty payload, so missing either
+   one silently corrupts the packet (FocusLock=20 shipped without its
+   cases: peers parsed `PData=0` and the whole feature looked dead —
+   self-test step 16 caught it). Always assert a serialize→parse
+   round-trip in the self-test step that exercises the type.
 3. `Core/Session.cs`: dispatch case in `OnPacket`.
 4. If it's a broadcast, decide `MachineIds.All` vs unicast and use
    `TrySend`/`BroadcastClipboard`-style helpers accordingly.

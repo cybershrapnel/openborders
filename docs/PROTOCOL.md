@@ -6,7 +6,7 @@ the contract between machines — if you change any of it, bump
 `Error(VersionMismatch)`.
 
 **v2 (current):** adds monitor-topology exchange (`Topology`), one-click
-key rotation (`KeyRotation`/`KeyAck`), monitor-aware handoff landing
+key rotation (`KeyRotation`/`KeyAck`), focus lock (`FocusLock` = 20, v2.1), monitor-aware handoff landing
 (`FocusGrant` carries a monitor index), and LAN pairing on UDP 15201
 (ECDH-wrapped key delivery — §10). v2 is a **semantic** bump: upgrade the
 whole grid at once; v1 peers are rejected with `VersionMismatch`.
@@ -116,6 +116,7 @@ Values are wire-stable: **never renumber; append new ones at the end.**
 | 17 | `Topology` | unicast, on link-up | `TopoBlob` = encoded monitor layout (§8) |
 | 18 | `KeyRotation` | giver→peer | `KeyBytes` = u32 LE length + UTF-8 new key (§9) |
 | 19 | `KeyAck` | peer→giver | — (no payload) |
+| 20 | `FocusLock` | broadcast | PData=target machine id (0=unlock), Src=issuer — pins grid-wide input focus; handoffs + directed requests are ignored until unlocked (v2.1) |
 
 `ErrorCodes`: `1=BadKey`, `2=VersionMismatch`, `3=IdConflict`, `4=Busy`.
 `ClipboardFormats`: `1=Text` (UTF-16LE), `2=Image` (PNG).
@@ -305,8 +306,12 @@ viewer (ScreenClient)                        host (ScreenServer)
 - **Framing:** every message is `[u32 LE len][ciphertext]`; length caps:
   hello/cmd 4 KiB, ack 1 MiB, frame 8 MiB. Commands: `0`=quit,
   `1`=view (+ `u32 LE` monitor index; replaces any current capture),
-  `2`=stop. Frames are JPEG q65 from GDI `CopyFromScreen` at ~20 fps, one
-  capture task per viewer connection (dedupe is a later optimization).
+  `2`=stop, `3`–`7`=input passthrough (see below), `8`/`9`=grid audio
+  start/stop, `10`=file list, `11`=file fetch, `12`=**CAD request** (v2.1 —
+  the viewer's CAD button asks the host to raise its secure desktop; the
+  host relays to the optional SAS helper service, `OpenBorders.Svc`). Frames are
+  JPEG q65 from GDI `CopyFromScreen` at ~20 fps with tile-hash dedupe
+  (skip / delta rects / keyframe — self-test step 15).
 - **Input passthrough (phase 2, click-to-control):** cmd kinds extend with
   `3`=move (`u16` x/y normalized 0..65535 *within the viewed monitor*; host
   maps `DenormalizeWithin` → virtual desktop → `MoveAbsolute`),

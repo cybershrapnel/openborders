@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <!-- UseWindowsForms pulls in the Windows Desktop framework refs
+         (Microsoft.Win32.Registry etc.) without any UI in this binary. -->
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>OpenBorders.Svc</AssemblyName>
+    <RootNamespace>OpenBorders.Svc</RootNamespace>
+    <AssemblyTitle>OpenBorders SAS/UAC helper</AssemblyTitle>
+    <Description>Remote Ctrl+Alt+Del (SendSAS) + UAC secure-desktop policy for OpenBorders.</Description>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.1" />
+  </ItemGroup>
+
+</Project>

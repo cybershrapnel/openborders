@@ -157,6 +157,34 @@ internal static class Native
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern bool BlockInput(bool fBlockIt);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, System.Text.StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);
+
+    [DllImport("user32.dll")]
+    public static extern bool CloseDesktop(IntPtr hDesktop);
+
+    const uint DESKTOP_READOBJECTS = 0x0001;
+    const int UOI_NAME = 2;
+
+    /// <summary>True while the secure (Winlogon) desktop owns input — the
+    /// Ctrl+Alt+Del / UAC / logon screen. GDI capture and synthetic injection
+    /// cannot reach the secure desktop from the normal one.</summary>
+    public static bool IsOnSecureDesktop()
+    {
+        IntPtr h = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+        if (h == IntPtr.Zero) return false;
+        try
+        {
+            System.Text.StringBuilder sb = new(256);
+            return GetUserObjectInformation(h, UOI_NAME, sb, (uint)sb.Capacity, out _)
+                && sb.ToString() == "Winlogon";
+        }
+        finally { CloseDesktop(h); }
+    }
+
     /// <summary>Virtual-desktop bounds (all monitors combined, can have
     /// negative origins on multi-monitor setups).</summary>
     public static RECT GetVirtualDesktopBounds()

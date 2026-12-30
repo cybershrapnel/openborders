@@ -87,6 +87,14 @@ public sealed class AppConfig
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 
+    /// <summary>Warp zones (v2.1): per-side edge bands that gate AND aim the
+    /// cursor handoff. Empty list = classic full-edge handoff (default).</summary>
+    public List<WarpZone> WarpZones { get; set; } = new();
+
+    /// <summary>The enabled warp zone for a side, if any.</summary>
+    public WarpZone? ZoneFor(NeighborSide side) =>
+        WarpZones.Find(z => z.Enabled && z.Side == side);
+
     /// <summary>When set, Save() writes HERE instead of the real
     /// %APPDATA%\OpenBorders\config.json. Only the self-test uses this — test
     /// configs must never clobber the user's real grid config (a pairing

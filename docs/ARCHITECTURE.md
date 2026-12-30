@@ -52,9 +52,9 @@ class header.
 | Component | File | Responsibility |
 |---|---|---|
 | `Program` | `Program.cs` | entry; `--selftest`; single-instance mutex per port; first-run → wizard; else tray; best-effort firewall rules (TCP grid port + screen sideband + UDP 15201) at startup |
-| `TrayApp` | `Ui/TrayApp.cs` | notify icon, menu (status, switch-to, All-mode, clipboard toggle, **Pair new PC / Join a PC / Rotate key / Virtual screens**, setup, exit); 1 s UI refresh; file-drop result tray balloons (queue + timer drain keeps ShowBalloonTip on the UI thread; clicking a "received" balloon opens the drop folder); rebuilds Session on config save |
+| `TrayApp` | `Ui/TrayApp.cs` | notify icon, menu (status, switch-to, All-mode, clipboard toggle, **focus lock** (lock-to-here / lock-to-next, state-checked), **Pair new PC / Join a PC / Rotate key / Virtual screens**, setup, exit); 1 s UI refresh; file-drop result tray balloons (queue + timer drain keeps ShowBalloonTip on the UI thread; clicking a "received" balloon opens the drop folder); rebuilds Session on config save |
 | `MainForm` | `Ui/MainForm.cs` | hub window: hosts MatrixPanel + a **wrapping** action-button row + full-width status strip (no button can clip at any size/scaling); closes to tray; dark title bar via DWM |
-| `SetupForm` | `Ui/SetupForm.cs` | dark settings page: this machine (name/id/port/key/clipboard/**incoming-files folder**) + diagnostics; neighbor placement lives on the matrix hub; validates via `AppConfig.Validate()` |
+| `SetupForm` | `Ui/SetupForm.cs` | dark settings page: this machine (name/id/port/key/clipboard/**incoming-files folder**) + **warp-zone card** (per-side band + landing mode) + **secure-desktop card** (helper install/remove, UAC desktop toggle) + diagnostics; neighbor placement lives on the matrix hub; validates via `AppConfig.Validate()` |
 | `PairHostForm` | `Ui/PairHostForm.cs` | v2: opens the time-boxed pairing window (optional key rotation first), live joiner list |
 | `PairJoinForm` | `Ui/PairJoinForm.cs` | v2: scan for pairing windows on the LAN, join one (installs key + neighbor slot) |
 | `MatrixPanel` | `Ui/MatrixPanel.cs` | 5×3 grid hub: this PC's real monitor layout in the center cell; neighbor chips draggable to any cell (drop-on-occupied swaps); double-click = jump focus / pair there |
@@ -64,21 +64,24 @@ class header.
 | `MonitorCapture` | `Net/MonitorCapture.cs` | shared per-monitor capture loop (perf pass): tile-hash dedupe → skip unchanged / delta rects for partial change / keyframe for joins + full changes; viewer registry with join-keyframe guarantee; injectable capture for self-test |
 | `TileDiffer` | `Net/TileDiffer.cs` | 64px tile-hash change detector: merged dirty rects, exact at tile granularity; first update / dimension change = everything dirty |
 | `FrameCombiner` | `Net/FrameCombiner.cs` | viewer-side delta applier: draws dirty-rect JPEGs onto the canvas bitmap in place |
-| `ScreenServer` | `Net/ScreenServer.cs` | sideband listener (grid port + 102): encrypted-hello auth gate, **shared per-monitor capture registry** (MonitorCapture per monitor — tile-hash dedupe → skip/delta/keyframe frames to all its viewers), input passthrough injection (OBMK-stamped → no handoff/re-forward; release-all on disconnect), **file-drop receiver** (reassemble chunks → size+SHA-256 check → sanitized write to Downloads\OpenBorders → ack), **ping echo** (`ob-screen-ping`, viewer RTT), **grid-audio sender** (WASAPI loopback → normalized 16-bit stereo PCM per viewer, cmd 8/9, NAudio), **file browser** (share-root listing cmd 10 + fetch-sender cmd 11 with sanitize + containment check) |
-| `ScreenClient` | `Net/ScreenClient.cs` | viewer transport: handshake, view + input commands, `SendFile` (Begin/chunks/End + ack wait), 1 Hz `SendPing` RTT probe, `SendAudioStart`/`Stop` + audio header/chunk receive (`AudioFormat`/`AudioData` events), `RequestFileList`/`FetchFile` (pull side: reassemble → SHA-256 → sanitized write → ack), keyframe/delta frame parsing (`Frame`/`Delta` events) + file-ack/ping-echo/audio/fetch receive loop |
+| `ScreenServer` | `Net/ScreenServer.cs` | sideband listener (grid port + 102): encrypted-hello auth gate, **shared per-monitor capture registry** (MonitorCapture per monitor — tile-hash dedupe → skip/delta/keyframe frames to all its viewers), input passthrough injection (OBMK-stamped → no handoff/re-forward; release-all on disconnect), **file-drop receiver** (reassemble chunks → size+SHA-256 check → sanitized write to Downloads\OpenBorders → ack), **ping echo** (`ob-screen-ping`, viewer RTT), **grid-audio sender** (WASAPI loopback → normalized 16-bit stereo PCM per viewer, cmd 8/9, NAudio), **file browser** (share-root listing cmd 10 + fetch-sender cmd 11 with sanitize + containment check), **secure-desktop watcher** (1 Hz Winlogon probe → StatusMessage ⚠ + tray refresh), **cmd 12 = CAD request** → Session relays to `SasClient` |
+| `ScreenClient` | `Net/ScreenClient.cs` | viewer transport: handshake, view + input commands, `SendFile` (Begin/chunks/End + ack wait), 1 Hz `SendPing` RTT probe, `SendAudioStart`/`Stop` + audio header/chunk receive (`AudioFormat`/`AudioData` events), `RequestFileList`/`FetchFile` (pull side: reassemble → SHA-256 → sanitized write → ack), keyframe/delta frame parsing (`Frame`/`Delta` events) + file-ack/ping-echo/audio/fetch receive loop, `SendCad` (cmd 12) |
 | `AppConfig` | `Core/AppConfig.cs` | JSON config at `%APPDATA%\OpenBorders\config.json`; key generator; validation; `.bak` kept on every save; `SavePathOverride` (self-test only — never write test configs to the real path) |
-| `Session` | `Core/Session.cs` | **the brain**: focus state machine, packet dispatch, edge handoff, hotkey actions, chaining; v2: monitor topology publish/receive, monitor-aware landing, key rotation |
+| `Session` | `Core/Session.cs` | **the brain**: focus state machine, packet dispatch, edge handoff, hotkey actions, chaining; v2: monitor topology publish/receive, monitor-aware landing, key rotation; v2.1: **focus lock** (grid-wide pin, packet 20; Ctrl+Alt+L / Ctrl+Alt+Shift+L), **warp-zone** gating + landing override, **CAD relay** to the SAS helper |
 | `PairingManager` | `Core/PairingManager.cs` | v2: LAN pairing (UDP 15201) — host window, discovery, ECDH/HKDF/AES-GCM key wrap, slot assignment |
 | `Mesh` | `Net/Mesh.cs` | listener + per-neighbor links, dial/retry backoff, heartbeats, dead-peer detection, routing (unicast + `All`); listener sets `ExclusiveAddressUse=false` so it can rebind during key-rotation mesh restarts |
 | `PeerLink` | `Net/PeerLink.cs` | one TCP peer: framing, Hello/HelloAck key proof, encrypt/decrypt, background receive loop |
 | `CryptoSession` | `Protocol/CryptoSession.cs` | PBKDF2 key, AES-256-GCM per-packet nonce (prefix‖counter), header-as-AAD |
-| `Packet` | `Protocol/Packet.cs` | 24 B header (de)serialization, per-type payload fields, MouseEvents flags; v2 types 17–19 |
+| `Packet` | `Protocol/Packet.cs` | 24 B header (de)serialization, per-type payload fields, MouseEvents flags; v2 types 17–20 (FocusLock = 20) |
 | `MonitorTopology` | `Input/MonitorTopology.cs` | v2: enumerate local monitors (DPI-unvirtualized), wire encode/decode, per-monitor normalize/denormalize, landing-monitor picker |
 | `ClipboardSync` | `Core/ClipboardSync.cs` | announce→request→chunk→end; SHA-256 echo guards; STA thread with interruptible wait — event-driven via a hidden `WM_CLIPBOARDUPDATE` listener window (best-effort; falls back to the 350 ms poll, which stays as a safety net) |
 | `InputHooks` | `Input/InputHooks.cs` | LL mouse+keyboard hooks; focus-mode gating; edge detection; hotkey table |
 | `Injector` | `Input/Injector.cs` | byte-built SendInput buffers (x64 layout!); "OBMK" echo marker |
-| `Native` | `Input/Native.cs` | P/Invoke surface + struct layouts |
-| `SelfTest` | `SelfTest.cs` | two-session end-to-end test + steps 8–11 (see README table). **All test configs use `SavePathOverride` → temp dir** |
+| `Native` | `Input/Native.cs` | P/Invoke surface + struct layouts + `IsOnSecureDesktop` (Winlogon desktop probe) |
+| `SelfTest` | `SelfTest.cs` | two-session end-to-end test + steps 8–18 (see README table). **All test configs use `SavePathOverride` → temp dir** |
+| `WarpZone` + `WarpZoneLogic` | `Core/WarpZone.cs` | per-edge warp band (StartPct..EndPct along the edge; outside = hard stop) + landing override (mirror / center / custom %); empty list = classic full-edge handoff |
+| `SasClient` | `Core/SasClient.cs` | helper-service client over loopback TCP 15399 (`[u32 len][line]`): `SendCommand` (never throws — "ERR …" when absent), `QueryState`, `InstallElevated`/`UninstallElevated` (runas) |
+| `OpenBorders.Svc` | `src/OpenBorders.Svc/` | **optional separate exe**: SYSTEM service `OpenBordersSas` — loopback TCP listener serving `CAD` (sas.dll `SendSAS`), `UACSECURE:0\|1` (`PromptOnSecureDesktop`), `STATUS`, `PING`; `--install` sets `SoftwareSASGeneration=1` + sc create/start (one UAC click) |
 
 ## 3. Focus state machine (Session)
 
@@ -107,6 +110,17 @@ peer. An earlier host-gated variant silently locked ALL-mode peers out
 (their input was suppressed and dropped) and dropped key-UP events on the
 "host" (stuck keys on peers) — both fixed, regression-covered by self-test
 step 7. `_allHost` is tracked only to display who started the session.
+
+**Focus lock (v2.1)** is orthogonal to the states above: while
+`_lockTarget != 0` (mesh packet 20, broadcast grid-wide), edge handoffs,
+chained handoffs and directed `RequestFocusTo` calls are all ignored — the
+grid's input stays pinned to the lock target until it's released.
+`Ctrl+Alt+L` toggles (lock-to-this-PC / unlock); `Ctrl+Alt+Shift+L` cycles
+the target (self → configured neighbors, wrapping). Lock is transient (never
+persisted); unlocking re-arms handoffs and leaves focus where it is.
+**Warp zones** gate the same handoff paths: a configured per-side band
+(StartPct..EndPct along the edge) decides *where* crossing is allowed and
+can override the landing (mirror / center / custom %).
 
 ### Handoff flows
 

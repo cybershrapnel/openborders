@@ -61,6 +61,12 @@ public sealed class TrayApp : ApplicationContext
         _allModeItem = new ToolStripMenuItem("All-PC mode (input to every machine)") { Checked = false };
         _allModeItem.Click += (_, _) => _session?.ToggleAllModeFromUi();
         _menu.Items.Add(_allModeItem);
+        _lockHereItem = new ToolStripMenuItem("Lock focus to this PC  (Ctrl+Alt+L)") { Checked = false };
+        _lockHereItem.Click += (_, _) => _session?.ToggleFocusLockFromUi();
+        _menu.Items.Add(_lockHereItem);
+        _lockNextItem = new ToolStripMenuItem("Lock focus to next PC  (Ctrl+Alt+Shift+L)");
+        _lockNextItem.Click += (_, _) => _session?.CycleFocusLockFromUi();
+        _menu.Items.Add(_lockNextItem);
         _clipboardItem = new ToolStripMenuItem("Share clipboard") { Checked = _cfg.ShareClipboard };
         _clipboardItem.Click += (_, _) => ToggleClipboard();
         _menu.Items.Add(_clipboardItem);
@@ -138,6 +144,8 @@ public sealed class TrayApp : ApplicationContext
 
     private ToolStripLabel _statusItem;
     private ToolStripMenuItem _switchMenu;
+    private ToolStripMenuItem _lockHereItem = null!;
+    private ToolStripMenuItem _lockNextItem = null!;
     private readonly ToolStripMenuItem _allModeItem;
     private readonly ToolStripMenuItem _clipboardItem;
 
@@ -351,6 +359,14 @@ public sealed class TrayApp : ApplicationContext
             if (top.Tag is uint id)
                 top.Enabled = _session?.IsNeighborConnected(id) ?? false;
         }
+
+        // Focus-lock menu state (lock shows up in the tooltip via GetStatusString).
+        uint locked = _session?.FocusLockedTo ?? 0;
+        _lockHereItem.Checked = locked == _cfg.MachineId;
+        _lockHereItem.Text = locked == _cfg.MachineId
+            ? "Unlock focus  (Ctrl+Alt+L)"
+            : "Lock focus to this PC  (Ctrl+Alt+L)";
+        _lockNextItem.Enabled = _cfg.Neighbors.Any(n => n.IsConfigured);
     }
 
     internal void ExitApp()

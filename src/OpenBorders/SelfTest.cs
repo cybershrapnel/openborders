@@ -882,6 +882,101 @@ public static class SelfTest
                 failures.AddRange(step15.Select(s => "step15: " + s));
             }
 
+            // ---- Step 17: warp zones (pure logic + config round-trip) ----
+            List<string> step17 = new();
+            try
+            {
+                // Desktop rect 1920x1080 at origin; Right-side zone = 40..60% band along Y.
+                WarpZone z = new() { Side = NeighborSide.Right, Enabled = true, StartPct = 40, EndPct = 60 };
+                if (!WarpZoneLogic.InZone(z, NeighborSide.Right, 1919, 540, 0, 0, 1920, 1080))
+                    step17.Add("mid-edge point (y=540, ~50%) should be inside the 40-60% band");
+                if (WarpZoneLogic.InZone(z, NeighborSide.Right, 1919, 100, 0, 0, 1920, 1080))
+                    step17.Add("y=100 (~9%) should be OUTSIDE the band");
+                if (WarpZoneLogic.InZone(z, NeighborSide.Right, 1919, 900, 0, 0, 1920, 1080))
+                    step17.Add("y=900 (~83%) should be OUTSIDE the band");
+
+                // Left side: same along-axis (Y), different band.
+                WarpZone zl = new() { Side = NeighborSide.Left, Enabled = true, StartPct = 0, EndPct = 50 };
+                if (!WarpZoneLogic.InZone(zl, NeighborSide.Left, 0, 300, 0, 0, 1920, 1080))
+                    step17.Add("left-edge y=300 (~28%) should be inside 0-50%");
+                if (WarpZoneLogic.InZone(zl, NeighborSide.Left, 0, 800, 0, 0, 1920, 1080))
+                    step17.Add("left-edge y=800 (~74%) should be outside 0-50%");
+
+                // Up/Down bands run along X.
+                WarpZone zu = new() { Side = NeighborSide.Up, Enabled = true, StartPct = 40, EndPct = 60 };
+                if (!WarpZoneLogic.InZone(zu, NeighborSide.Up, 1000, 0, 0, 0, 1920, 1080))
+                    step17.Add("top-edge x=1000 (~52%) should be inside the band");
+                if (WarpZoneLogic.InZone(zu, NeighborSide.Up, 200, 0, 0, 0, 1920, 1080))
+                    step17.Add("top-edge x=200 (~10%) should be outside the band");
+
+                // Landing ratios: mirror leaves them alone; center and custom override.
+                int rx = 512, ry = 12345;
+                WarpZoneLogic.ApplyLanding(new WarpZone { DestMode = 0 }, ref rx, ref ry);
+                if (rx != 512 || ry != 12345) step17.Add("mirror mode must not touch ratios");
+                rx = 512; ry = 12345;
+                WarpZoneLogic.ApplyLanding(new WarpZone { DestMode = 1 }, ref rx, ref ry);
+                if (rx != 32768 || ry != 32768) step17.Add($"center mode should give 32768/32768, got {rx}/{ry}");
+                rx = 0; ry = 0;
+                WarpZoneLogic.ApplyLanding(new WarpZone { DestMode = 2, DestXPct = 25, DestYPct = 75 }, ref rx, ref ry);
+                if (rx != 16383 || ry != 49151) step17.Add($"custom 25%/75% should give 16383/49151, got {rx}/{ry}");
+
+                // Config round-trip: zones must survive JSON serialization.
+                AppConfig rt = new() { MachineId = 20, MachineName = "SELFTEST-WARP", Port = 15409, Key = "selftest-warp-key", FirstRun = false };
+                rt.WarpZones.Add(z);
+                rt.WarpZones.Add(zl);
+                string json = System.Text.Json.JsonSerializer.Serialize(rt);
+                AppConfig? back = System.Text.Json.JsonSerializer.Deserialize<AppConfig>(json);
+                if (back == null || back.WarpZones.Count != 2
+                    || back.WarpZones[0].StartPct != 40 || back.WarpZones[0].EndPct != 60
+                    || back.WarpZones[1].Side != NeighborSide.Left)
+                    step17.Add("WarpZones did not survive config serialization");
+                if (back?.ZoneFor(NeighborSide.Right) == null)
+                    step17.Add("ZoneFor(Right) missed the deserialized zone");
+            }
+            catch (Exception ex) { step17.Add("exception: " + ex.Message); }
+            Console.WriteLine((step17.Count == 0 ? "PASS" : "FAIL") + "  step17: warp zones (band gating per side + landing modes + config round-trip)");
+            failures.AddRange(step17.Select(s => "step17: " + s));
+
+            // ---- Step 18: SAS/UAC plumbing (no admin needed) ----
+            List<string> step18 = new();
+            try
+            {
+                // 1) secure-desktop detection must read false on the normal desktop.
+                if (Native.IsOnSecureDesktop()) step18.Add("IsOnSecureDesktop() true on the normal desktop?!");
+
+                // 2) viewer CAD button -> sideband cmd 12 -> server CadRequested.
+                AppConfig sasCfg = new() { MachineId = 19, MachineName = "SELFTEST-SAS", Port = 15404, Key = "selftest-sas-key", FirstRun = false };
+                ScreenServer? sasSrv = new(sasCfg);
+                bool cadFired = false;
+                sasSrv.CadRequested += () => cadFired = true;
+                try
+                {
+                    sasSrv.Start();
+                    using ScreenClient sasCli = new("127.0.0.1", ScreenServer.PortFor(15404), sasCfg.Key);
+                    sasCli.Handshake(19);
+                    sasCli.SendCad();
+                    if (!PumpUntil(() => cadFired, 3_000)) step18.Add("cmd 12 never reached the server's CadRequested");
+                }
+                finally { sasSrv.Dispose(); }
+
+                // 3) helper-service listener: graceful when not installed (ERR…),
+                //    works when it is (OK). Never throws either way.
+                (bool installed, bool running, string detail) = SasClient.QueryState();
+                string ping = SasClient.SendCommand("PING", 1200);
+                if (running)
+                {
+                    if (ping != "OK") step18.Add($"service running but PING reply was '{ping}'");
+                }
+                else if (!ping.StartsWith("ERR"))
+                {
+                    step18.Add($"service not running ({detail}) but PING returned '{ping}'");
+                }
+                Console.WriteLine($"DIAG step18: helper {detail}; PING -> {ping}");
+            }
+            catch (Exception ex) { step18.Add("exception: " + ex.Message); }
+            Console.WriteLine((step18.Count == 0 ? "PASS" : "FAIL") + "  step18: SAS/UAC plumbing (desktop probe + cmd 12 CAD + helper listener graceful)");
+            failures.AddRange(step18.Select(s => "step18: " + s));
+
             sa.Start(installInputHooks: false);
             sb.Start(installInputHooks: false);
             // Both sessions share one real system clipboard, so the poll loop
@@ -1034,6 +1129,39 @@ public static class SelfTest
                     bool allOk = bothIn && toB >= 3 && toA >= 3 && bothOut;
                     Console.WriteLine($"{(allOk ? "PASS" : "FAIL")}  step7: ALL mode broadcast both ways (A->B {toB}/3, B->A {toA}/3, joined={bothIn}, exited={bothOut})");
                     if (!allOk) failures.Add($"step7: ALL mode (joined={bothIn}, toB={toB}, toA={toA}, exited={bothOut})");
+                }
+
+                // ---- Step 16: focus lock — pin input grid-wide, block handoffs ----
+                if (failures.Count == 0)
+                {
+                    // Cycle twice from B: first press locks to self (B=2), second
+                    // moves the lock to A (=1). After that A owns input, B is
+                    // driven by A, and NO handoff or directed focus request may
+                    // change that until unlock.
+                    sb.CycleFocusLockFromUi();
+                    bool selfLocked = PumpUntil(() => sa.FocusLockedTo == 2 && sb.FocusLockedTo == 2, 3_000);
+                    sb.CycleFocusLockFromUi();
+                    bool routed = PumpUntil(() => sa.FocusLockedTo == 1 && sb.FocusLockedTo == 1
+                        && sa.ControlledBy == 0 && sb.ControlledBy == 1, 6_000);
+
+                    // Blocked while locked: edge handoffs + directed requests.
+                    bool blockedA = !sa.SelfTestTriggerHandoff(NeighborSide.Right);
+                    bool blockedB = !sb.SelfTestTriggerHandoff(NeighborSide.Left);
+                    sa.RequestFocusTo(2);
+                    Pump(500);
+                    bool stateHeld = sa.ControlledBy == 0 && sb.ControlledBy == 1;
+
+                    // Unlock re-arms: directed focus requests work again.
+                    sa.ToggleFocusLockFromUi();
+                    bool unlocked = PumpUntil(() => sa.FocusLockedTo == 0 && sb.FocusLockedTo == 0, 3_000);
+                    sa.RequestFocusTo(2);
+                    bool reArmed = PumpUntil(() => sa.ControlledBy == 2 && sb.ControlledBy == 0, 5_000);
+
+                    bool lockOk = selfLocked && routed && blockedA && blockedB && stateHeld && unlocked && reArmed;
+                    Console.WriteLine($"DIAG step16: selfLocked={selfLocked} routed={routed} blockedA={blockedA} blockedB={blockedB} held={stateHeld} unlocked={unlocked} reArmed={reArmed}");
+                    Console.WriteLine((lockOk ? "PASS" : "FAIL") + "  step16: focus lock (cycle->pin input, handoffs+requests blocked, unlock re-arms)");
+                    if (!lockOk)
+                        failures.Add($"step16: focus lock (selfLocked={selfLocked}, routed={routed}, blockedA={blockedA}, blockedB={blockedB}, held={stateHeld}, unlocked={unlocked}, reArmed={reArmed})");
                 }
             }
             else

@@ -204,6 +204,15 @@ public sealed class Packet
                 key.CopyTo(b, 4);
                 return b;
             }
+            case PacketType.FocusLock:
+            {
+                // v2.1: 4 bytes — target machine id (0 = unlock). WITHOUT
+                // this case the payload silently serializes empty and every
+                // peer parses PData=0 = "unlock" (self-test step 16 caught it).
+                byte[] b = new byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(b, unchecked((uint)PData));
+                return b;
+            }
             default:
                 return Array.Empty<byte>(); // Bye, KeyAck and unknown: no payload
         }
@@ -298,6 +307,9 @@ public sealed class Packet
                     p.KeyBytes = payload.Slice(4, (int)len).ToArray();
                 break;
             }
+            case PacketType.FocusLock when payload.Length >= 4:
+                p.PData = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload[..4]);
+                break;
         }
         return p;
     }

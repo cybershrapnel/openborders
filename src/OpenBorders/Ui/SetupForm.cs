@@ -21,6 +21,10 @@ public sealed class SetupForm : Form
     Button _btnCopy = null!;
     CheckBox _chkClipboard = null!;
     Label _lblError = null!;
+    CheckBox _chkUacNormal = null!;
+    Label _lblSvcStatus = null!;
+    bool _uacReady;
+    readonly List<(NeighborSide Side, WarpRow Row)> _warpRows = new();
     readonly System.Windows.Forms.Timer _copyTimer = new() { Interval = 1200 };
 
     public SetupForm(AppConfig cfg)
@@ -36,10 +40,12 @@ public sealed class SetupForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(560, 716);
+        ClientSize = new Size(560, 1140);
         AutoScroll = true; // short working area => scroll instead of hiding buttons
 
         BuildUi(cfg);
+
+        Shown += (_, _) => RefreshSecureStatus();
 
         Theme.ClampToWorkingArea(this); // small/scaled screens: keep Save reachable
         _copyTimer.Tick += (_, _) => { _btnCopy.Text = "Copy"; _copyTimer.Stop(); };
@@ -191,9 +197,170 @@ public sealed class SetupForm : Form
         };
         cardDrop.Controls.Add(btnBrowse);
 
+        // ---- card: warp zones (v2.1) ----
+        Panel cardWarp = Theme.CardPanel();
+        cardWarp.Location = new Point(24, 520);
+        cardWarp.Size = new Size(512, 226);
+        Controls.Add(cardWarp);
+
+        cardWarp.Controls.Add(Theme.SectionTitle("Warp zones"));
+        ((Label)cardWarp.Controls[0]).Location = new Point(16, 12);
+
+        Label warpHint = Theme.HintLabel("Let the cursor cross an edge only inside a band — outside the band the edge is a hard stop. Landing can mirror the cursor, center on the target, or aim at a custom point.");
+        warpHint.Location = new Point(16, 34);
+        warpHint.Size = new Size(480, 28);
+        cardWarp.Controls.Add(warpHint);
+
+        Label colEdge = Theme.HintLabel("Edge");
+        colEdge.Location = new Point(16, 64);
+        cardWarp.Controls.Add(colEdge);
+        Label colBand = Theme.HintLabel("Band  from → to  (% along edge)");
+        colBand.Location = new Point(86, 64);
+        cardWarp.Controls.Add(colBand);
+        Label colDest = Theme.HintLabel("Landing");
+        colDest.Location = new Point(252, 64);
+        cardWarp.Controls.Add(colDest);
+        Label colAim = Theme.HintLabel("Aim  X%   Y%");
+        colAim.Location = new Point(368, 64);
+        cardWarp.Controls.Add(colAim);
+
+        (NeighborSide side, string label)[] sides =
+        {
+            (NeighborSide.Right, "Right"),
+            (NeighborSide.Left, "Left"),
+            (NeighborSide.Down, "Down"),
+            (NeighborSide.Up, "Up"),
+        };
+        int rowY = 82;
+        foreach ((NeighborSide side, string label) in sides)
+        {
+            WarpZone? z = cfg.WarpZones.Find(zz => zz.Side == side);
+            WarpRow row = new();
+
+            row.Enable = new CheckBox
+            {
+                Text = label,
+                ForeColor = Theme.Fg,
+                BackColor = Theme.Card,
+                Font = new Font("Segoe UI", 9f),
+                AutoSize = true,
+                Location = new Point(16, rowY),
+                Checked = z?.Enabled ?? false,
+                UseMnemonic = false,
+            };
+            cardWarp.Controls.Add(row.Enable);
+
+            row.From = Theme.DarkNumeric(0, 100, z?.StartPct ?? 25);
+            row.From.Location = new Point(86, rowY - 3);
+            row.From.Size = new Size(56, 26);
+            cardWarp.Controls.Add(row.From);
+
+            Label arrow = new() { Text = "→", ForeColor = Theme.Dim, AutoSize = true, Location = new Point(146, rowY + 1), UseMnemonic = false };
+            cardWarp.Controls.Add(arrow);
+
+            row.To = Theme.DarkNumeric(0, 100, z?.EndPct ?? 75);
+            row.To.Location = new Point(162, rowY - 3);
+            row.To.Size = new Size(56, 26);
+            cardWarp.Controls.Add(row.To);
+
+            row.Dest = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Theme.Input,
+                ForeColor = Theme.Fg,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 8.5f),
+                Location = new Point(226, rowY - 2),
+                Size = new Size(110, 26),
+            };
+            row.Dest.Items.AddRange(new object[] { "Mirror", "Center", "Custom %" });
+            row.Dest.SelectedIndex = Math.Clamp(z?.DestMode ?? 0, 0, 2);
+            cardWarp.Controls.Add(row.Dest);
+
+            row.X = Theme.DarkNumeric(0, 100, z?.DestXPct ?? 50);
+            row.X.Location = new Point(344, rowY - 3);
+            row.X.Size = new Size(52, 26);
+            cardWarp.Controls.Add(row.X);
+
+            row.Y = Theme.DarkNumeric(0, 100, z?.DestYPct ?? 50);
+            row.Y.Location = new Point(402, rowY - 3);
+            row.Y.Size = new Size(52, 26);
+            cardWarp.Controls.Add(row.Y);
+
+            _warpRows.Add((side, row));
+            rowY += 30;
+        }
+
+        Label warpFoot = Theme.HintLabel("Zones are per-edge on THIS machine; which neighbor an edge reaches is decided by the grid layout (hub matrix).");
+        warpFoot.Location = new Point(16, 202);
+        warpFoot.Size = new Size(480, 16);
+        cardWarp.Controls.Add(warpFoot);
+
+        // ---- card: secure desktop (SAS / UAC helper) ----
+        Panel cardSec = Theme.CardPanel();
+        cardSec.Location = new Point(24, 758);
+        cardSec.Size = new Size(512, 170);
+        Controls.Add(cardSec);
+
+        cardSec.Controls.Add(Theme.SectionTitle("Secure desktop — SAS / UAC helper"));
+        ((Label)cardSec.Controls[0]).Location = new Point(16, 12);
+
+        _lblSvcStatus = Theme.HintLabel("helper service: checking…");
+        _lblSvcStatus.Location = new Point(16, 38);
+        _lblSvcStatus.Size = new Size(480, 18);
+        cardSec.Controls.Add(_lblSvcStatus);
+
+        Button btnSvcInstall = Theme.FlatButton("Install helper service…");
+        btnSvcInstall.Location = new Point(16, 62);
+        btnSvcInstall.Size = new Size(170, 28);
+        btnSvcInstall.Click += (_, _) =>
+        {
+            _lblSvcStatus.Text = SasClient.InstallElevated();
+            RecheckServiceLater();
+        };
+        cardSec.Controls.Add(btnSvcInstall);
+
+        Button btnSvcRemove = Theme.FlatButton("Remove");
+        btnSvcRemove.Location = new Point(194, 62);
+        btnSvcRemove.Size = new Size(90, 28);
+        btnSvcRemove.Click += (_, _) =>
+        {
+            _lblSvcStatus.Text = SasClient.UninstallElevated();
+            RecheckServiceLater();
+        };
+        cardSec.Controls.Add(btnSvcRemove);
+
+        _chkUacNormal = new CheckBox
+        {
+            Text = "Show UAC prompts on the normal desktop (remote-clickable)",
+            ForeColor = Theme.Fg,
+            BackColor = Theme.Card,
+            Font = new Font("Segoe UI", 9f),
+            AutoSize = true,
+            Location = new Point(16, 98),
+            Checked = true,
+            UseMnemonic = false,
+        };
+        _chkUacNormal.CheckedChanged += (_, _) =>
+        {
+            if (!_uacReady) return;
+            string resp = SasClient.SendCommand(_chkUacNormal.Checked ? "UACSECURE:0" : "UACSECURE:1");
+            _lblSvcStatus.Text = resp.StartsWith("OK")
+                ? (_chkUacNormal.Checked
+                    ? "UAC prompts now render on the normal desktop"
+                    : "UAC prompts are back on the secure desktop")
+                : "helper unreachable — " + resp;
+        };
+        cardSec.Controls.Add(_chkUacNormal);
+
+        Label secHint = Theme.HintLabel("The viewer's CAD button (Ctrl+Alt+Del on the host) also needs this helper installed ON THE HOST. Windows only honors SendSAS from a service process, so installing runs elevated once.");
+        secHint.Location = new Point(16, 126);
+        secHint.Size = new Size(480, 32);
+        cardSec.Controls.Add(secHint);
+
         // ---- card 4: diagnostics ----
         Panel card3 = Theme.CardPanel();
-        card3.Location = new Point(24, 520);
+        card3.Location = new Point(24, 940);
         card3.Size = new Size(512, 92);
         Controls.Add(card3);
 
@@ -220,26 +387,91 @@ public sealed class SetupForm : Form
             AutoSize = true,
             ForeColor = Theme.RedSoft,
             Font = new Font("Segoe UI", 8.5f),
-            Location = new Point(24, 624),
+            Location = new Point(24, 1044),
             MaximumSize = new Size(512, 0),
             UseMnemonic = false,
         };
         Controls.Add(_lblError);
 
         Button btnCancel = Theme.FlatButton("Run in tray");
-        btnCancel.Location = new Point(272, 668);
+        btnCancel.Location = new Point(272, 1088);
         btnCancel.Size = new Size(120, 34);
         btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
 
         Button btnSave = Theme.AccentButton("Save && connect");
-        btnSave.Location = new Point(400, 668);
+        btnSave.Location = new Point(400, 1088);
         btnSave.Size = new Size(136, 34);
         btnSave.Click += (_, _) => TrySave();
         Controls.Add(btnSave);
 
         AcceptButton = btnSave;
         CancelButton = btnCancel;
+    }
+
+    /// <summary>One warp-zone row in the settings card.</summary>
+    sealed class WarpRow
+    {
+        public CheckBox Enable = null!;
+        public NumericUpDown From = null!, To = null!, X = null!, Y = null!;
+        public ComboBox Dest = null!;
+
+        public WarpZone ToZone(NeighborSide side) => new()
+        {
+            Side = side,
+            Enabled = Enable.Checked,
+            StartPct = (int)From.Value,
+            EndPct = (int)To.Value,
+            DestMode = Dest.SelectedIndex,
+            DestXPct = (int)X.Value,
+            DestYPct = (int)Y.Value,
+        };
+    }
+
+    void RefreshSecureStatus()
+    {
+        (bool installed, bool running, string detail) = SasClient.QueryState();
+        if (IsDisposed) return;
+        _lblSvcStatus.Text = $"helper service: {detail}";
+        _lblSvcStatus.ForeColor = running ? Theme.Green : installed ? Theme.Amber : Theme.Dim;
+        if (!installed || !running) { _uacReady = false; return; }
+        _ = Task.Run(() =>
+        {
+            string st = SasClient.SendCommand("STATUS");
+            int uac = ParseField(st, "uac", 1);
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed) return;
+                    _uacReady = false;
+                    _chkUacNormal.Checked = uac == 0;
+                    _uacReady = true;
+                    _lblSvcStatus.Text = $"helper service: {detail} · UAC on {(uac == 0 ? "normal" : "secure")} desktop";
+                });
+            }
+            catch { /* form closed mid-query */ }
+        });
+    }
+
+    void RecheckServiceLater()
+    {
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(3500);
+            if (!IsDisposed)
+                try { BeginInvoke(RefreshSecureStatus); } catch { }
+        });
+    }
+
+    static int ParseField(string s, string field, int def)
+    {
+        int i = s.IndexOf(field + "=", StringComparison.Ordinal);
+        if (i < 0) return def;
+        int j = i + field.Length + 1;
+        int k = j;
+        while (k < s.Length && (char.IsDigit(s[k]) || s[k] == '-')) k++;
+        return int.TryParse(s.AsSpan(j, k - j), out int v) ? v : def;
     }
 
     private void CopyKey()
@@ -278,6 +510,10 @@ public sealed class SetupForm : Form
         // The grid (neighbors + cells) is edited in the hub matrix — carry it over.
         foreach (NeighborConfig n in _cfg.Neighbors)
             candidate.Neighbors.Add(n);
+
+        // Warp zones are edited right here — write the UI rows into the candidate.
+        foreach ((NeighborSide side, WarpRow row) in _warpRows)
+            candidate.WarpZones.Add(row.ToZone(side));
 
         List<string> problems = candidate.Validate();
         if (problems.Count == 0 && candidate.MachineName.Length == 0)

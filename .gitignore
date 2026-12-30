@@ -4,6 +4,7 @@ obj/
 
 # Standalone exe (build artifact — rebuild: dotnet publish, see README.md)
 /OpenBorders.exe
+/OpenBorders.Svc.exe
 
 # Decompiled Microsoft MWB reference code (proprietary; regenerate with
 # ilspycmd — exact commands in docs/RE-FINDINGS.md §1). Not source, not
