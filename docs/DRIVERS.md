@@ -163,7 +163,7 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
 |---|---|---|
 | M1 | Toolchain: WDK 10.0.26100 + BuildTools + sample/OpenVAC/VDD sources local | **done** |
 | M2 | `IddSampleDriver` builds + test-signs unmodified | **done** (2026-12-30): VS component installed → artifacts `IddSampleDriver.dll` + `IddSampleApp.exe` + auto-catalog, `MSBUILD_EXIT=0`. Pitfalls fixed en route: NuGet-package props neutralized (package ships `Build.Tasks.18.0.dll`, targets want 17.0 under MSBuild17 → MSB4062; installed Kits 26100 has 17.0 ✓); toolsets land platform-scoped (`Platforms\x64\PlatformToolsets\…`, not top-level); Spectre libs absent → `-p:Driver_SpectreMitigation=false` (MSB8040) |
-| M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | **in progress** — VDD audio + HDR display building via the M2 toolchain (`build-vdd.cmd`); OpenVAC itself still needs LLVM clang-cl |
+| M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | **audio done / display nearly** — VDD `VirtualAudioDriver.sys` builds clean (`AUDIO_EXIT=0`, package folder with INF+cat) and is signable; MttVDD (IddCx 1.11 HDR display) compiles against installed toolset + package 28000 iddcx headers + WDF submodule, last gap = ATL component (installing). OpenVAC itself still needs LLVM clang-cl |
 | M4 | Virtual monitor loads & appears in Display settings (test-signing on) | pending — needs reboot |
 | M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | pending |
 | M6 | `OpenBorders Cable` endpoints load; loopback test PASS | pending — needs reboot |
