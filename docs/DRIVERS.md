@@ -165,7 +165,7 @@ endpoint** (NAudio `WasapiLoopbackCapture`). With a cable installed:
 | M2 | `IddSampleDriver` builds + test-signs unmodified | **done** (2026-12-30): VS component installed → artifacts `IddSampleDriver.dll` + `IddSampleApp.exe` + auto-catalog, `MSBUILD_EXIT=0`. Pitfalls fixed en route: NuGet-package props neutralized (package ships `Build.Tasks.18.0.dll`, targets want 17.0 under MSBuild17 → MSB4062; installed Kits 26100 has 17.0 ✓); toolsets land platform-scoped (`Platforms\x64\PlatformToolsets\…`, not top-level); Spectre libs absent → `-p:Driver_SpectreMitigation=false` (MSB8040) |
 | M3 | OpenVAC builds + test-signs unmodified (`tools\build.ps1`) | **done (via VDD)** — `VirtualAudioDriver.sys` (KMDF audio; package INF+cat) and `MttVDD.dll` (IddCx 1.11 HDR display) build clean (`AUDIO_EXIT=0` / `DISPLAY_EXIT=0`) and are signed with the staged cert (consistent Inf2Cat catalogs). Gaps fixed en route: WDF submodule init; ATL component (`Microsoft.VisualStudio.Component.VC.ATL`); package-28000 `um\iddcx\1.11` headers (vcxproj include patch); `-p:IDDCX_LIB_PATH=<pkg>\c\Lib\10.0.28000.0\um\x64\iddcx\1.11\` (Kits 26100 has no 1.11 libs). OpenVAC itself still needs LLVM clang-cl |
 | M4 | Virtual monitor loads & appears in Display settings (test-signing on) | pending — needs reboot |
-| M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | **both sides done** (driver: vdd branch `openborders-m5` @ 1155715, built + test-signed; reader: `FrameExportReader` + config flag + Setup card + step20, self-test 20/20 — 2026-12-30); E2E proof awaits driver install + reboot |
+| M5 | Frame export in `SwapChainProcessor` + user-mode reader proof | **both sides done + E2E proven** (driver: vdd branch `openborders-m5` @ 577a45a, built + test-signed + NULL-DACL fix; reader: `FrameExportReader` + config flag + Setup card; self-test steps 20–21, bar 21/21 — 2026-12-30). Real-hardware proof awaits a driver-installable machine — NOT this host (server: no reboots / test-signing) |
 | M6 | `OpenBorders Cable` endpoints load; loopback test PASS | pending — needs reboot |
 | M7 | Grid-audio endpoint selection (host source / viewer sink) + self-test step | **done** (71e686e): `AudioEndpoints` + config fields + SetupForm combos + device-aware capture/playback; self-test **step19** green (19/19 ALL PASSED) |
 | M8 | Virtual screen served from swap-chain export (headless-host use case) | pending — rides M5 |
@@ -246,6 +246,13 @@ test cert — dll + regenerated catalog). What shipped:
 then restart the display adapter / reboot. The driver log gains
 "OpenBorders frame export ENABLED (instance)." when the gate is on.
 
+**DACL fix (2026-12-30 follow-up, vdd branch `openborders-m5` @ 577a45a)**:
+the export section + event are created with a NULL-DACL security descriptor
+(unrestricted). The UMDF host creates them in a service context while the
+OpenBorders app runs interactive NON-elevated — a default service DACL can
+deny the app access. advapi32 is loaded dynamically (no link-input changes).
+Rebuilt + re-signed.
+
 ### Reader side — DONE (2026-12-30)
 
 Shipped in OpenBorders (main):
@@ -271,10 +278,20 @@ Shipped in OpenBorders (main):
   exported yet).
 - **Self-test step20** — synthetic OBEX section through parse + conversion for
   both formats (pixel-exact channel-order assertions), plus rejection of
-  zeroed/truncated headers. Full bar: **20/20 PASS** (2026-12-30).
+  zeroed/truncated headers.
+- **Self-test step21** — full E2E with NO driver: an in-process fake producer
+  creates real named section + event and streams animated OBEX frames through
+  `FrameExportReader` → `ScreenServer` → viewer (monitor list, dimensions,
+  frame motion, and the view-only input guard all asserted). It uses
+  session-local test names (`Local\…`) via a reader prefix hook because a
+  non-elevated process cannot create `Global\` sections (err 5 —
+  SeCreateGlobalPrivilege; `Global\` events are exempt).
+  Full bar: **21/21 PASS** (2026-12-30).
 
-End-to-end proof still needs the driver installed + the test-signing reboot
-(above), then: enable the export gate, put a window on the virtual monitor,
-tick the checkbox — the virtual monitor shows up in the viewer list. That
-closes M5 and sets up M8 (virtual screen served from the swap-chain export,
-the headless-host use case).
+The reader → screen-server → viewer pipeline is proven end-to-end by step21.
+What remains is REAL-HARDWARE proof, on a machine where a test-signing reboot
+is acceptable — NOT this host (server; it stays driver-free). There: install,
+enable the export gate, put a window on the virtual monitor, tick the
+checkbox — the virtual monitor appears in the viewer list. That closes M5 on
+hardware and sets up M8 (virtual screen served from the swap-chain export —
+the headless-host use case, which can run on any reboot-tolerant box).
