@@ -114,6 +114,12 @@ public sealed class ScreenViewForm : Form
         _canvas.KeyUp += OnCanvasKeyUp;
         Deactivate += (_, _) => ReleaseControlIfOn();
 
+        // File-drop relay: drag files from Explorer onto the picture => they
+        // ship to the machine being viewed (lands in their Downloads\OpenBorders).
+        _canvas.AllowDrop = true;
+        _canvas.DragEnter += OnCanvasDragEnter;
+        _canvas.DragDrop += OnCanvasDragDrop;
+
         _canvas.Paint += PaintCanvas;
 
         _statusBar.Controls.Add(_status);
@@ -254,6 +260,55 @@ public sealed class ScreenViewForm : Form
         {
             _status.Text = "switch failed: " + ex.Message;
         }
+    }
+
+    // ---- file-drop relay ----
+
+    void OnCanvasDragEnter(object? s, DragEventArgs e)
+    {
+        // WinForms DragEventArgs: set .Effect (singular); None on anything
+        // that isn't a file drop.
+        e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true
+            ? DragDropEffects.Copy
+            : DragDropEffects.None;
+    }
+
+    void OnCanvasDragDrop(object? s, DragEventArgs e)
+    {
+        if (e.Data?.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0) return;
+        if (_client == null || !_connected)
+        {
+            _status.Text = "connect to a machine first, then drop files onto its screen";
+            return;
+        }
+        _ = Task.Run(() => SendDroppedFiles(files));
+    }
+
+    void SendDroppedFiles(string[] files)
+    {
+        ScreenClient? cli = _client;
+        if (cli == null) return;
+        int sent = 0, failed = 0;
+        foreach (string f in files)
+        {
+            if (Directory.Exists(f)) continue; // folders: not in v1 scope
+            string fname = Path.GetFileName(f);
+            SafeInvoke(() => _status.Text = $"sending {fname}…");
+            try
+            {
+                (bool ok, string detail) = cli.SendFile(f, (uint)(sent + failed));
+                if (ok) sent++;
+                else { failed++; SafeInvoke(() => _status.Text = $"file failed: {detail}"); }
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                SafeInvoke(() => _status.Text = "file failed: " + ex.Message);
+            }
+        }
+        SafeInvoke(() => _status.Text = failed == 0
+            ? $"delivered {sent} file(s) to {_peerName} — check their Downloads\\OpenBorders"
+            : $"delivered {sent}, failed {failed}");
     }
 
     // ---- control (phase 2: input passthrough) ----

@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using OpenBorders.Protocol;
@@ -26,11 +28,17 @@ public sealed class ScreenClient : IDisposable
     static readonly byte[] AadAck = "ob-screen-ack"u8.ToArray();
     static readonly byte[] AadCmd = "ob-screen-cmd"u8.ToArray();
     static readonly byte[] AadFrame = "ob-screen-frame"u8.ToArray();
+    static readonly byte[] AadFile = "ob-screen-file"u8.ToArray();
+    static readonly byte[] AadFileData = "ob-screen-filedata"u8.ToArray();
     const int MaxFrameLen = 8 * 1024 * 1024;
+    const int FileChunkSize = 256 * 1024;
+    const long MaxSendFileBytes = 100L * 1024 * 1024; // MWB-parity cap
 
     readonly string _host;
     readonly int _port;
     readonly CryptoSession _crypto;
+    readonly object _sendLock = new();
+    readonly ConcurrentDictionary<uint, TaskCompletionSource<bool>> _pendingFileAcks = new();
     TcpClient? _tcp;
     NetworkStream? _ns;
     Task? _recvTask;
@@ -81,6 +89,7 @@ public sealed class ScreenClient : IDisposable
 
             Monitors = ParseMonitors(Encoding.UTF8.GetString(ack));
             ns.ReadTimeout = Timeout.Infinite;
+            _recvTask ??= Task.Run(RecvLoop); // frames + file acks flow from here on
             return Monitors;
         }
         catch
@@ -169,6 +178,77 @@ public sealed class ScreenClient : IDisposable
         try { SendCmd(new byte[] { 7 }); } catch { /* best effort */ }
     }
 
+    // ---- file-drop relay (drag a file onto the viewer => ship it to the peer) ----
+
+    /// <summary>Send a local file to the peer over the sideband. Blocks until
+    /// the peer confirms (wrote it to disk after a SHA-256 check) or the
+    /// timeout hits. Call from a background thread. fileIndex correlates the
+    /// ack; each file is Begin/chunks/End on the same encrypted channel.</summary>
+    public (bool Ok, string Detail) SendFile(string path, uint fileIndex = 0, int timeoutMs = 120_000)
+    {
+        NetworkStream ns = _ns ?? throw new InvalidOperationException("not connected");
+        FileInfo fi = new(path);
+        if (!fi.Exists) return (false, "file not found");
+        if (fi.Length <= 0) return (false, "file is empty");
+        if (fi.Length > MaxSendFileBytes)
+            return (false, $"file too large ({fi.Length / (1024.0 * 1024):0} KB; cap is {MaxSendFileBytes / (1024 * 1024)} MB)");
+        string name = Path.GetFileName(path);
+        if (string.IsNullOrWhiteSpace(name)) return (false, "bad file name");
+
+        byte[] hash;
+        using (FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            hash = SHA256.HashData(fs); // pass 1: integrity digest (streamed, no full in-memory copy)
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingFileAcks[fileIndex] = tcs; // register BEFORE Begin: no ack race
+        try
+        {
+            // Begin: [1][u32 fileIndex][u32 nameLen][name utf8][u64 size][sha256]
+            byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+            byte[] begin = new byte[49 + nameBytes.Length];
+            begin[0] = 1;
+            BitConverter.TryWriteBytes(begin.AsSpan(1), fileIndex);
+            BitConverter.TryWriteBytes(begin.AsSpan(5), (uint)nameBytes.Length);
+            nameBytes.CopyTo(begin, 9);
+            BitConverter.TryWriteBytes(begin.AsSpan(9 + nameBytes.Length), fi.Length);
+            hash.CopyTo(begin, 17 + nameBytes.Length);
+            SendEncrypted(ns, begin, AadFile);
+
+            // Chunks: [u32 chunkLen][bytes]
+            using (FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                byte[] buf = new byte[FileChunkSize];
+                int read;
+                while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    byte[] chunk = new byte[4 + read];
+                    BitConverter.TryWriteBytes(chunk, (uint)read);
+                    Buffer.BlockCopy(buf, 0, chunk, 4, read);
+                    SendEncrypted(ns, chunk, AadFileData);
+                }
+            }
+
+            // End: [2][u32 fileIndex]
+            byte[] end = new byte[5];
+            end[0] = 2;
+            BitConverter.TryWriteBytes(end.AsSpan(1), fileIndex);
+            SendEncrypted(ns, end, AadFile);
+
+            if (!tcs.Task.Wait(timeoutMs)) return (false, "peer did not confirm in time");
+            return tcs.Task.Result
+                ? (true, "delivered")
+                : (false, "peer refused the file (name/size limits, or integrity check failed)");
+        }
+        catch (Exception ex)
+        {
+            return (false, "send failed: " + ex.Message);
+        }
+        finally
+        {
+            _pendingFileAcks.TryRemove(fileIndex, out _);
+        }
+    }
+
     void SendCmd(byte[] cmd)
     {
         NetworkStream ns = _ns ?? throw new InvalidOperationException("not connected");
@@ -185,11 +265,28 @@ public sealed class ScreenClient : IDisposable
             while (!_disposed)
             {
                 int len = BitConverter.ToInt32(ReadExact(ns, 4), 0);
-                if (len <= 0 || len > MaxFrameLen) { reason = "peer sent a malformed frame"; break; }
-                byte[]? jpeg = _crypto.Decrypt(ReadExact(ns, len), AadFrame);
-                if (jpeg == null) { reason = "frame failed authentication — key mismatch or tampering"; break; }
-                FramesReceived++;
-                Frame?.Invoke(jpeg);
+                if (len <= 0 || len > MaxFrameLen) { reason = "peer sent a malformed message"; break; }
+                byte[] blob = ReadExact(ns, len);
+
+                byte[]? frame = _crypto.Decrypt(blob, AadFrame);
+                if (frame != null)
+                {
+                    FramesReceived++;
+                    Frame?.Invoke(frame);
+                    continue;
+                }
+
+                byte[]? fmsg = _crypto.Decrypt(blob, AadFile);
+                if (fmsg != null && fmsg.Length >= 6 && fmsg[0] == 3) // file ack: [3][u32 idx][u8 ok]
+                {
+                    uint idx = BitConverter.ToUInt32(fmsg, 1);
+                    if (_pendingFileAcks.TryGetValue(idx, out TaskCompletionSource<bool>? tcs))
+                        tcs.TrySetResult(fmsg[5] != 0);
+                    continue;
+                }
+
+                reason = "message failed authentication — key mismatch or tampering";
+                break;
             }
         }
         catch
@@ -202,8 +299,11 @@ public sealed class ScreenClient : IDisposable
     void SendEncrypted(NetworkStream ns, byte[] plaintext, byte[] aad)
     {
         byte[] blob = _crypto.Encrypt(plaintext, aad);
-        WriteLen(ns, blob.Length);
-        ns.Write(blob, 0, blob.Length);
+        lock (_sendLock) // each message atomic: input + file chunks share this socket
+        {
+            WriteLen(ns, blob.Length);
+            ns.Write(blob, 0, blob.Length);
+        }
     }
 
     static MonitorInfo[] ParseMonitors(string json)

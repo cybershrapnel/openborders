@@ -280,6 +280,10 @@ viewer (ScreenClient)                        host (ScreenServer)
   │ ◀──────── len | Enc(jpeg, "ob-screen-frame") ─────────── │  ~20 fps, q65
   │ ── len | Enc([3=move][u16 xN][u16 yN], "ob-screen-cmd") ▶ │  click-to-control:
   │ ── len | Enc([4=button]/[5=wheel]/[6=key]/[7=release]) ▶ │  injected on host
+  │ ── len | Enc([1=begin][idx][name][size][sha256], file) ▶ │
+  │ ── len | Enc([u32 len][chunk], "ob-screen-filedata") ▶ │  file-drop relay:
+  │ ── len | Enc([2=end][idx], "ob-screen-file") ─────────▶ │  verify + write to
+  │ ◀──────── len | Enc([3=ack][idx][ok], "ob-screen-file") │  Downloads\OpenBorders
   │ ── len | Enc([0=quit]|[2=stop], "ob-screen-cmd") ──────▶ │
 ```
 
@@ -306,6 +310,17 @@ viewer (ScreenClient)                        host (ScreenServer)
   is active on that connection; on disconnect or control loss (alt-tab,
   toggle off) the host runs `ReleaseAll` — stuck-key safety, same rule as
   mesh handoff.
+- **File-drop relay (phase 3):** drag files from Explorer onto the viewer's
+  picture and each file ships over the same sideband: `Begin` =
+  `[1][u32 fileIndex][u32 nameLen][name][u64 size][sha256]` under AAD
+  `ob-screen-file`, then 256 KiB chunks `[u32 chunkLen][bytes]` under
+  `ob-screen-filedata`, then `End` = `[2][u32 fileIndex]`. The host
+  reassembles, checks size + SHA-256, sanitizes the name (directories
+  stripped, invalid chars → `_`, reserved device names prefixed, ≤200 chars —
+  a drop can never escape the drop dir) and writes it to
+  `%USERPROFILE%\Downloads\OpenBorders` (collision → `" (1)"` suffix), then
+  acks `[3][u32 fileIndex][u8 ok]` under `ob-screen-file`. 100 MB per-file
+  cap (MWB parity); refused files are never written.
 - **Firewall:** `Program.cs` adds a best-effort rule for the sideband port
   alongside the grid/pairing rules.
 - Not part of the mesh protocol: no new `PacketType`s, no topology exchange —

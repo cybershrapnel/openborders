@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text.Json;
 using OpenBorders.Core;
 using OpenBorders.Input;
@@ -38,11 +39,16 @@ public sealed class ScreenServer : IDisposable
     const long JpegQuality = 65;
     const int TargetFps = 20;
     const int MaxCmdLen = 4096;
+    const int MaxMsgLen = 8 * 1024 * 1024;            // general C→S message cap (covers file chunks)
+    const int MaxFileChunkLen = 1024 * 1024;          // single file-drop chunk cap
+    const long MaxFileDropBytes = 100L * 1024 * 1024; // per-file cap (MWB parity: 100 MB)
 
     static readonly byte[] AadHello = "ob-screen-hello"u8.ToArray();
     static readonly byte[] AadAck = "ob-screen-ack"u8.ToArray();
     static readonly byte[] AadCmd = "ob-screen-cmd"u8.ToArray();
     static readonly byte[] AadFrame = "ob-screen-frame"u8.ToArray();
+    static readonly byte[] AadFile = "ob-screen-file"u8.ToArray();
+    static readonly byte[] AadFileData = "ob-screen-filedata"u8.ToArray();
 
     static readonly ImageCodecInfo JpegCodec =
         ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
@@ -59,6 +65,11 @@ public sealed class ScreenServer : IDisposable
 
     /// <summary>Fires for every injected input event (diagnostics + self-test).</summary>
     public event Action<string>? InputInjected;
+
+    /// <summary>Where dropped files land. Null =&gt; %USERPROFILE%\Downloads\OpenBorders.
+    /// Self-test overrides this to a temp dir so it never touches the real
+    /// Downloads folder.</summary>
+    public string? FileDropDirectory { get; set; }
 
     public ScreenServer(AppConfig cfg)
     {
@@ -127,14 +138,29 @@ public sealed class ScreenServer : IDisposable
             }
             StatusMessage?.Invoke($"screen: machine {peerId} connected ({mons.Count} monitor(s) published)");
 
-            // ---- command loop.
+            // ---- unified message loop: commands, input, file drops. Each
+            // C→S message is [u32 len][blob]; the blob is authenticated under
+            // exactly one AAD, so we try each known AAD in turn (cmd is by far
+            // the most common, so it is checked first).
             ns.ReadTimeout = Timeout.Infinite;
+            FileDrop drop = new();
             while (_cts != null && !_cts.IsCancellationRequested)
             {
-                int clen = BitConverter.ToInt32(ReadExact(ns, 4), 0);
-                if (clen <= 0 || clen > MaxCmdLen) break;
-                byte[]? cmd = _crypto.Decrypt(ReadExact(ns, clen), AadCmd);
-                if (cmd == null || cmd.Length < 1) break; // wrong key / tamper / desync
+                int len = BitConverter.ToInt32(ReadExact(ns, 4), 0);
+                if (len <= 0 || len > MaxMsgLen) break;
+                byte[] blob = ReadExact(ns, len);
+
+                byte[]? cmd = _crypto.Decrypt(blob, AadCmd);
+                if (cmd == null || cmd.Length < 1)
+                {
+                    // Not a command — try the file-drop messages.
+                    byte[]? fdata = _crypto.Decrypt(blob, AadFileData);
+                    if (fdata != null) { HandleFileDropChunk(drop, fdata); continue; }
+                    byte[]? fmeta = _crypto.Decrypt(blob, AadFile);
+                    if (fmeta != null) { HandleFileDropMeta(drop, fmeta, ns, sendLock); continue; }
+                    break; // not decryptable under any known AAD: tamper / desync
+                }
+                if (cmd.Length > MaxCmdLen) break;
                 byte kind = cmd[0];
                 if (kind == 0) break; // quit
                 if (kind == 2) { capCts?.Cancel(); capCts = null; continue; } // stop viewing
@@ -293,6 +319,174 @@ public sealed class ScreenServer : IDisposable
             off += r;
         }
         return buf;
+    }
+
+    // ---- file-drop relay (a peer drops files onto the viewer; we receive,
+    //      verify and write them). Wire, all under the sideband's AES-GCM:
+    //      Begin  C→S  Enc([1][u32 fileIndex][u32 nameLen][name][u64 size][sha256], "ob-screen-file")
+    //      Chunk  C→S  Enc([u32 chunkLen][bytes],                        "ob-screen-filedata")
+    //      End    C→S  Enc([2][u32 fileIndex],                           "ob-screen-file")
+    //      Ack    S→C  Enc([3][u32 fileIndex][u8 ok],                    "ob-screen-file")
+    // Files transfer sequentially (Begin/Chunk…/End per file); the peer writes
+    // each completed file to its Downloads\OpenBorders after a SHA-256 check.
+
+    void HandleFileDropMeta(FileDrop drop, byte[] msg, NetworkStream ns, object sendLock)
+    {
+        byte type = msg[0];
+        if (type == 1) // Begin
+        {
+            if (msg.Length < 9) { SendFileAck(ns, sendLock, 0, false); return; }
+            uint idx = BitConverter.ToUInt32(msg, 1);
+            uint nameLen = BitConverter.ToUInt32(msg, 5);
+            if (nameLen == 0 || nameLen > 1024 || msg.Length < 49 + (int)nameLen)
+            {
+                StatusMessage?.Invoke("file drop refused: malformed begin");
+                SendFileAck(ns, sendLock, idx, false);
+                return;
+            }
+            string rawName = System.Text.Encoding.UTF8.GetString(msg, 9, (int)nameLen);
+            long size = BitConverter.ToInt64(msg, 9 + (int)nameLen);
+            byte[] hash = msg.AsSpan(17 + (int)nameLen, 32).ToArray();
+            string safe = SanitizeDropName(rawName);
+            if (safe.Length == 0 || size <= 0 || size > MaxFileDropBytes)
+            {
+                StatusMessage?.Invoke($"file drop refused: '{rawName}' ({size} bytes)");
+                SendFileAck(ns, sendLock, idx, false);
+                return;
+            }
+            drop.Name = safe;
+            drop.Size = size;
+            drop.Hash = hash;
+            drop.Buf = new MemoryStream();
+            StatusMessage?.Invoke($"file drop started: '{safe}' ({size} bytes)");
+        }
+        else if (type == 2) // End
+        {
+            uint idx = msg.Length >= 5 ? BitConverter.ToUInt32(msg, 1) : 0;
+            FinishFileDrop(drop, ns, sendLock, idx);
+        }
+        // type 3 (ack) is S→C only — ignored if one ever shows up here.
+    }
+
+    void HandleFileDropChunk(FileDrop drop, byte[] msg)
+    {
+        if (drop.Buf == null || msg.Length < 4) return; // stray chunk with no Begin
+        uint chunkLen = BitConverter.ToUInt32(msg, 0);
+        if (chunkLen == 0 || chunkLen > MaxFileChunkLen || msg.Length < 4 + chunkLen) return;
+        if (drop.Buf.Length + chunkLen > MaxFileDropBytes)
+        {
+            StatusMessage?.Invoke("file drop aborted: exceeded size cap");
+            drop.Buf?.Dispose();
+            drop.Buf = null;
+            return;
+        }
+        drop.Buf.Write(msg, 4, (int)chunkLen);
+    }
+
+    void FinishFileDrop(FileDrop drop, NetworkStream ns, object sendLock, uint fileIndex)
+    {
+        bool ok = false;
+        try
+        {
+            if (drop.Buf != null && drop.Hash != null && drop.Size > 0)
+            {
+                byte[] data = drop.Buf.ToArray();
+                if (data.LongLength != drop.Size)
+                    StatusMessage?.Invoke($"file drop '{drop.Name}' rejected: size mismatch ({data.LongLength} != {drop.Size})");
+                else if (!SHA256.HashData(data).AsSpan().SequenceEqual(drop.Hash))
+                    StatusMessage?.Invoke($"file drop '{drop.Name}' rejected: hash mismatch");
+                else
+                {
+                    string dest = UniqueDropPath(ResolveDropDir(), drop.Name!);
+                    File.WriteAllBytes(dest, data);
+                    ok = true;
+                    StatusMessage?.Invoke($"file drop received: '{Path.GetFileName(dest)}' ({data.LongLength} bytes)");
+                }
+            }
+            else
+            {
+                StatusMessage?.Invoke("file drop rejected: incomplete transfer");
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusMessage?.Invoke($"file drop failed: {ex.Message}");
+        }
+        finally
+        {
+            drop.Buf?.Dispose();
+            drop.Buf = null;
+            drop.Name = null;
+            drop.Hash = null;
+            drop.Size = -1;
+        }
+        SendFileAck(ns, sendLock, fileIndex, ok);
+    }
+
+    void SendFileAck(NetworkStream ns, object sendLock, uint fileIndex, bool ok)
+    {
+        try
+        {
+            byte[] msg = new byte[6]; // [3][u32 fileIndex][u8 ok]
+            msg[0] = 3;
+            BitConverter.TryWriteBytes(msg.AsSpan(1), fileIndex);
+            msg[5] = (byte)(ok ? 1 : 0);
+            byte[] blob = _crypto.Encrypt(msg, AadFile);
+            lock (sendLock)
+            {
+                WriteLen(ns, blob.Length);
+                ns.Write(blob, 0, blob.Length);
+            }
+        }
+        catch { /* peer vanished */ }
+    }
+
+    string ResolveDropDir() => FileDropDirectory
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                       "Downloads", "OpenBorders");
+
+    /// <summary>Strip directories, replace invalid chars, trim Win32-hostile
+    /// trailing dots/spaces, cap length, and neutralize reserved device names.
+    /// A dropped file must never escape the drop directory. (internal: the
+    /// self-test asserts the traversal defenses directly.)</summary>
+    internal static string SanitizeDropName(string raw)
+    {
+        string name = Path.GetFileName(raw.Replace('\\', '/'));
+        foreach (char c in Path.GetInvalidFileNameChars())
+            name = name.Replace(c, '_');
+        name = name.Trim().TrimEnd('.', ' ');
+        if (name.Length == 0 || name is "." or "..") return "";
+        if (name.Length > 200) name = name[..200];
+        string stem = Path.GetFileNameWithoutExtension(name).ToUpperInvariant();
+        if (stem is "CON" or "PRN" or "AUX" or "NUL"
+            or "COM0" or "COM1" or "COM2" or "COM3" or "COM4" or "COM5" or "COM6" or "COM7" or "COM8" or "COM9"
+            or "LPT0" or "LPT1" or "LPT2" or "LPT3" or "LPT4" or "LPT5" or "LPT6" or "LPT7" or "LPT8" or "LPT9")
+            name = "_" + name;
+        return name;
+    }
+
+    static string UniqueDropPath(string dir, string name)
+    {
+        Directory.CreateDirectory(dir);
+        string dest = Path.Combine(dir, name);
+        if (!File.Exists(dest)) return dest;
+        string stem = Path.GetFileNameWithoutExtension(name);
+        string ext = Path.GetExtension(name);
+        for (int i = 1; i < 1000; i++)
+        {
+            dest = Path.Combine(dir, $"{stem} ({i}){ext}");
+            if (!File.Exists(dest)) return dest;
+        }
+        return Path.Combine(dir, $"{stem}_{DateTime.UtcNow:yyyyMMddHHmmssfff}{ext}");
+    }
+
+    /// <summary>Per-connection assembly state for one in-flight file drop.</summary>
+    sealed class FileDrop
+    {
+        public string? Name;
+        public long Size = -1;
+        public byte[]? Hash;
+        public MemoryStream? Buf;
     }
 
     public void Dispose()

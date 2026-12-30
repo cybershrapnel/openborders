@@ -58,9 +58,9 @@ class header.
 | `PairJoinForm` | `Ui/PairJoinForm.cs` | v2: scan for pairing windows on the LAN, join one (installs key + neighbor slot) |
 | `MatrixPanel` | `Ui/MatrixPanel.cs` | 5×3 grid hub: this PC's real monitor layout in the center cell; neighbor chips draggable to any cell (drop-on-occupied swaps); double-click = jump focus / pair there |
 | `Theme` | `Ui/Theme.cs` | shared dark palette + control factories (flat buttons, dark text boxes, cards) |
-| `ScreenViewForm` | `Ui/ScreenViewForm.cs` | virtual-screens viewer: machine + monitor pickers, Fit/Actual render, fps status, **Control toggle** (input passthrough: mouse/keyboard on the picture go to the peer) |
-| `ScreenServer` | `Net/ScreenServer.cs` | sideband listener (grid port + 102): encrypted-hello auth gate, per-viewer GDI capture → JPEG → AES-GCM frames, input passthrough injection (OBMK-stamped → no handoff/re-forward; release-all on disconnect) |
-| `ScreenClient` | `Net/ScreenClient.cs` | viewer transport: handshake, view + input commands, frame receive loop |
+| `ScreenViewForm` | `Ui/ScreenViewForm.cs` | virtual-screens viewer: machine + monitor pickers, Fit/Actual render, fps status, **Control toggle** (input passthrough: mouse/keyboard on the picture go to the peer), **file drop** (drag files onto the picture → ship to peer) |
+| `ScreenServer` | `Net/ScreenServer.cs` | sideband listener (grid port + 102): encrypted-hello auth gate, per-viewer GDI capture → JPEG → AES-GCM frames, input passthrough injection (OBMK-stamped → no handoff/re-forward; release-all on disconnect), **file-drop receiver** (reassemble chunks → size+SHA-256 check → sanitized write to Downloads\OpenBorders → ack) |
+| `ScreenClient` | `Net/ScreenClient.cs` | viewer transport: handshake, view + input commands, `SendFile` (Begin/chunks/End + ack wait), frame + file-ack receive loop |
 | `AppConfig` | `Core/AppConfig.cs` | JSON config at `%APPDATA%\OpenBorders\config.json`; key generator; validation; `.bak` kept on every save; `SavePathOverride` (self-test only — never write test configs to the real path) |
 | `Session` | `Core/Session.cs` | **the brain**: focus state machine, packet dispatch, edge handoff, hotkey actions, chaining; v2: monitor topology publish/receive, monitor-aware landing, key rotation |
 | `PairingManager` | `Core/PairingManager.cs` | v2: LAN pairing (UDP 15201) — host window, discovery, ECDH/HKDF/AES-GCM key wrap, slot assignment |

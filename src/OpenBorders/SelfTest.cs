@@ -478,6 +478,74 @@ public static class SelfTest
                 failures.AddRange(step11.Select(s => "step11: " + s));
             }
 
+            // 12: file-drop relay — a viewer sends a file over the sideband;
+            // the host must reassemble, SHA-256-verify and write it into the
+            // (test-overridden) drop directory byte-for-byte, handle name
+            // collisions, and never let a hostile name escape the directory.
+            {
+                List<string> step12 = new();
+                string tmp = Path.Combine(Path.GetTempPath(), "openborders-selftest");
+                string dropsDir = Path.Combine(tmp, "drops12");
+                string srcPath = Path.Combine(tmp, "drop-src-12.bin");
+                AppConfig fdCfg = new()
+                {
+                    MachineId = 15, MachineName = "SELFTEST-FILEDROP", Port = 15401,
+                    Key = "selftest-filedrop-key-0987654321", FirstRun = false,
+                    SavePathOverride = TestConfigPath("filedrop-host"),
+                };
+                ScreenServer? srv = null;
+                try
+                {
+                    Directory.CreateDirectory(tmp);
+                    if (Directory.Exists(dropsDir)) Directory.Delete(dropsDir, true);
+                    Directory.CreateDirectory(dropsDir);
+
+                    // 1 MiB + 12345 bytes: exercises multi-chunk assembly + a short tail chunk.
+                    byte[] content = new byte[1024 * 1024 + 12345];
+                    new Random(12345).NextBytes(content);
+                    File.WriteAllBytes(srcPath, content);
+
+                    srv = new ScreenServer(fdCfg) { FileDropDirectory = dropsDir };
+                    srv.Start();
+                    Thread.Sleep(200); // listener up
+
+                    ScreenClient cli = new("127.0.0.1", ScreenServer.PortFor(15401), fdCfg.Key);
+                    cli.Handshake(16);
+                    (bool ok, string detail) = cli.SendFile(srcPath, 0, 30_000);
+                    if (!ok) step12.Add($"SendFile failed: {detail}");
+
+                    string dest = Path.Combine(dropsDir, "drop-src-12.bin");
+                    if (!File.Exists(dest)) step12.Add("host never wrote the dropped file");
+                    else
+                    {
+                        byte[] got = File.ReadAllBytes(dest);
+                        if (got.Length != content.Length) step12.Add($"size {got.Length} != {content.Length}");
+                        else if (!got.AsSpan().SequenceEqual(content)) step12.Add("bytes differ after relay");
+                    }
+
+                    // Collision: same name again => "name (1).ext"; first copy untouched.
+                    (bool ok2, string detail2) = cli.SendFile(srcPath, 0, 30_000);
+                    if (!ok2) step12.Add($"second SendFile failed: {detail2}");
+                    if (!File.Exists(Path.Combine(dropsDir, "drop-src-12 (1).bin")))
+                        step12.Add("collision copy 'drop-src-12 (1).bin' missing");
+                    cli.Dispose();
+
+                    // Sanitizer defenses (wire-level names never reach the disk
+                    // unsanitized): traversal, backslash traversal, reserved name.
+                    if (ScreenServer.SanitizeDropName("../../evil.txt") != "evil.txt")
+                        step12.Add("sanitizer failed on forward-slash traversal");
+                    if (ScreenServer.SanitizeDropName("..\\..\\windows\\system32\\x.txt") != "x.txt")
+                        step12.Add("sanitizer failed on backslash traversal");
+                    if (ScreenServer.SanitizeDropName("CON") != "_CON")
+                        step12.Add("sanitizer failed on reserved device name");
+                }
+                catch (Exception ex) { step12.Add("exception: " + ex.Message); }
+                finally { srv?.Dispose(); }
+                Console.WriteLine((step12.Count == 0 ? "PASS" : "FAIL") + "  step12: file-drop relay (sideband transfer -> sha256 -> disk write + collisions + sanitizer)");
+                foreach (string s in step12) Console.WriteLine("      - " + s);
+                failures.AddRange(step12.Select(s => "step12: " + s));
+            }
+
             sa.Start(installInputHooks: false);
             sb.Start(installInputHooks: false);
             // Both sessions share one real system clipboard, so the poll loop

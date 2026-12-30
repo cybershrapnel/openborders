@@ -67,7 +67,7 @@ You never hand-type the shared key again:
 Machines that were offline keep the old key and re-join with a pairing
 window.
 
-### Virtual screens (v1 — view-only live monitor streaming)
+### Virtual screens (live streaming + control + file drop)
 
 Tray → **"Virtual screens…"** (or the hub's **Screens…** button) opens a
 viewer: pick a machine on the grid, pick one of its monitors, and watch it
@@ -84,6 +84,12 @@ and keys are forwarded and injected there, stamped so they never trigger
 handoffs or get re-broadcast). Lose focus (alt-tab) or toggle off and the
 target releases any held buttons/keys automatically. One capture task per
 viewer connection.
+
+**File drop:** drag files from Explorer onto the viewed picture and they are
+shipped to that machine over the same encrypted sideband (256 KiB chunks,
+SHA-256 verified) and land in its `Downloads\OpenBorders` folder — names are
+sanitized so nothing can escape that directory. 100 MB per file, same cap as
+MWB.
 
 True OS-level "extended display" (the peer showing up as a real monitor)
 needs an IddCx virtual-display driver — a separate project.
@@ -183,10 +189,10 @@ openborders/
 | Key rotation | re-type everywhere | ✓ **one click**; online peers sync over the wire, offline re-join |
 | Edge handoff + screen matrix | ✓ 4 sides | ✓ **free 5×3 grid** (lines, L-shapes, corners, diagonals) |
 | Multi-monitor handoff | treats desktop as one canvas | ✓ **monitor-aware landing** (per-machine topology exchange; lands on the right monitor) |
-| Live screen view of a paired PC | ✗ | ✓ **virtual screens** (encrypted sideband, ~20 fps, view + click-to-control) |
+| Live screen view of a paired PC | ✗ | ✓ **virtual screens** (encrypted sideband, ~20 fps, view + click-to-control + file drop) |
 | All-PC mode (Ctrl×4) | ✓ | ✓ |
 | Hotkeys Ctrl+Alt+F1..F4 / S / Q, Win+L take-back | partial | ✓ |
-| Clipboard sync (text + image) | ✓ + drag-drop relay | ✓ (text + image; **no drag-drop relay yet**) |
+| Clipboard sync (text + image) | ✓ + drag-drop relay | ✓ text + image; **file relay** = drag files onto a viewed screen (SHA-256 verified → Downloads\OpenBorders) |
 | Ctrl+Alt+Del / SAS routing | ✓ (via service) | ✗ (needs a service; see MODDING.md) |
 | Config storage | registry | JSON file (backupable/diffable, `.bak` on every save) |
 | Wire protocol | 32/64B fixed records | 24B header + GCM, versioned (v2: topology/rotation/pairing) |
