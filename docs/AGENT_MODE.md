@@ -104,6 +104,45 @@ pipeline). The method name may be positional (first bare argument).
   hygiene). Input methods are not fired in the self-test (injection is
   covered by step11); verify those live with obctl.
 
+## Design references
+
+Agent mode is OpenBorders' answer to the agentic computer-use wave, and the
+open implementations were studied before building:
+
+- **OpenAI Skydive** (Dec 2026) — the proprietary computer-use agent that
+  started it all ("see what's on your screen, click, type, navigate").
+- **[freefall](https://github.com/walidboulanouar/freefall)** (MIT, 47k+
+  stars, v0.6.0) — "the #1 open-source alternative": a Swift/Rust **client**
+  (screen capture, input injection, on-screen companion + draw overlay) plus
+  a Python **brain** (any LLM), speaking a versioned WebSocket protocol
+  (`protocol/freefall-protocol.v1.json` — JSON-Schema-contracted,
+  loopback-only by default, **dry-run is the default mode**, capability
+  negotiation, macOS Accessibility element queries, confirm-before-risky
+  flows, brain identity proofs, MCP bridge, `act_batch`/`finish` planner
+  tools). Its README officially disclaims look-alike repos (e.g.
+  `hawerjamon/freefall` is NOT canonical) — `walidboulanouar` is the one.
+- Related: `colonelpanic8/freefall` (Rust; Skydive client for
+  Linux/Windows/Android), `starixs/StarDive`, `lingdujieshuo/freefall-windows`.
+
+### What maps to what
+
+| freefall concept | OpenBorders agent mode |
+|---|---|
+| Client (capture + inject + companion) | This app: `capture`/`click`/`type`/… over the agent endpoint; OBMK-marked injection |
+| Brain (LLM loop, any model) | The orchestrator — an AI agent driving `obctl` (or raw JSON-lines) |
+| Brain↔client WebSocket protocol v1 | Agent protocol v1 above — JSON-lines TCP; **token auth instead of loopback, because the brain is usually ANOTHER machine** (that is the multi-box point) |
+| Modes (dry-run default, background, drive, guide) | Not yet — dry-run is the top adoption candidate |
+| Capabilities (`ax.query`, `draw`, `routines`, `voice.out`, …) | Partial: monitors + capture; `list_windows` / UI-Automation query = planned |
+| Routines (macro replay) | Not yet |
+| Confirm-before-risky / SafetyEvent | Audit log + token discipline + the human-gated Setup toggle |
+| Activity log | `agent-audit.log` (equivalent, masked args) |
+| `act_batch` / `finish` planner tools | Orchestrator-side concern (the AI agent batches its own calls) |
+
+Threat-model difference: freefall keeps the brain loopback (the client trusts
+only its own child process, plus identity proofs); agent mode is built for a
+**remote** brain, so auth (fail-closed token) + audit logging carry the
+security load instead of loopback.
+
 ## Multi-box workflow
 
 Run OpenBorders with agent mode on each box, keep the IPs + tokens on the
@@ -111,5 +150,13 @@ orchestrator side, and drive them with obctl (or any JSON-lines client):
 capture to see, click/type/key to act, shell for anything else. Every box
 keeps its own audit log — the paper trail of what the agent did, when.
 
-Planned (not yet built): `list_windows`, region capture, audio state, file
-transfer through the agent channel, broadcast calls to the whole grid.
+Planned (not yet built) — first items informed by the freefall protocol
+study: a **dry-run mode** (plan-and-show without clicking — freefall's
+DEFAULT), `list_windows` + UI-Automation element query (their `ax.query` /
+`ax.hit`), drag + mouse/key down-up holds (their executor vocabulary),
+wait/sleep, clipboard read (`copy`), routines (macro replay), confirm
+flows for risky operations, and a machine-readable schema file for this
+protocol (they ship JSON Schema + cross-implementation spec tests — worth
+doing before the method set grows further). Also open: region capture,
+audio state, file transfer through the agent channel, broadcast calls to
+the whole grid.
