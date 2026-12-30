@@ -283,6 +283,9 @@ viewer (ScreenClient)                        host (ScreenServer)
   │ ── len | Enc([8=audio-start]|[9=audio-stop], cmd) ──▶ │
   │ ◀──────── len | Enc([rate][ch][bits], "ob-audio-hdr") │  grid audio: host output
   │ ◀──────── len | Enc([u32 len][pcm16 stereo], adata) ─ │  -> viewer, 16-bit stereo
+  │ ── len | Enc([10=list]|[11+name=fetch], cmd) ───────▶ │  remote file browser:
+  │ ◀──────── len | Enc([{n,s,t}...], "ob-screen-filelist") │  share-root listing /
+  │ ◀──────── len | Enc(Begin/chunks/End, file AADs) ──── │  file pulled back
   │ ── len | Enc([3=move][u16 xN][u16 yN], "ob-screen-cmd") ▶ │  click-to-control:
   │ ── len | Enc([4=button]/[5=wheel]/[6=key]/[7=release]) ▶ │  injected on host
   │ ── len | Enc([1=begin][idx][name][size][sha256], file) ▶ │
@@ -338,6 +341,14 @@ viewer (ScreenClient)                        host (ScreenServer)
   48 kHz). Same AES-GCM session, same grid-key auth — the encrypted
   sibling of VBAN (reverse-engineering notes: `docs/VBCABLE-RE.md`).
   Self-test step 13 plays a local tone and asserts the PCM arrives.
+- **Remote file browser (pull side):** cmd `10` = list the share root
+  (the drop folder) → JSON `[{n,s,t}]` under `ob-screen-filelist`; cmd
+  `11`+name = fetch one file → the drop-relay Begin/chunks/End mirrored
+  in the S→C direction (same AADs), SHA-256 verified client-side, written
+  locally sanitized + collision-suffixed, acked `[3][idx][ok]` back.
+  Sanitized name + path-containment check: a fetch can never escape the
+  share root; 100 MB cap both ways. Self-test step 14 covers listing,
+  byte-identity, and traversal refusal.
 - **Firewall:** `Program.cs` adds a best-effort rule for the sideband port
   alongside the grid/pairing rules.
 - Not part of the mesh protocol: no new `PacketType`s, no topology exchange —

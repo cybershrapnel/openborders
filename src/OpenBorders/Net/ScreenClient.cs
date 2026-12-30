@@ -33,6 +33,7 @@ public sealed class ScreenClient : IDisposable
     static readonly byte[] AadPing = "ob-screen-ping"u8.ToArray();
     static readonly byte[] AadAudioHdr = "ob-audio-hdr"u8.ToArray();
     static readonly byte[] AadAudioData = "ob-audio-data"u8.ToArray();
+    static readonly byte[] AadFileList = "ob-screen-filelist"u8.ToArray();
     const int MaxFrameLen = 8 * 1024 * 1024;
     const int FileChunkSize = 256 * 1024;
     const long MaxSendFileBytes = 100L * 1024 * 1024; // MWB-parity cap
@@ -42,6 +43,11 @@ public sealed class ScreenClient : IDisposable
     readonly CryptoSession _crypto;
     readonly object _sendLock = new();
     readonly ConcurrentDictionary<uint, TaskCompletionSource<bool>> _pendingFileAcks = new();
+    readonly ConcurrentDictionary<uint, TaskCompletionSource<(bool Ok, string Detail)>> _pendingFetches = new();
+    readonly object _fetchLock = new();       // serializes fetch requests: one file on the wire
+    IncomingFetch? _incoming;                 // file currently being reassembled FROM the peer
+    TaskCompletionSource<string>? _fileListTcs;
+    uint _fetchSeq;
     TcpClient? _tcp;
     NetworkStream? _ns;
     Task? _recvTask;
@@ -287,6 +293,70 @@ public sealed class ScreenClient : IDisposable
     /// <summary>Turn the peer's output audio OFF (cmd kind 9).</summary>
     public void SendAudioStop() => SendCmd(new byte[] { 9 });
 
+    // ---- remote file browser (pull files FROM the peer) ----
+
+    /// <summary>Ask the peer for its share-root listing (JSON: [{n,s,t}]).
+    /// Blocks up to timeoutMs. Call from a background thread.</summary>
+    public string RequestFileList(int timeoutMs = 5000)
+    {
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fileListTcs = tcs;
+        try
+        {
+            SendCmd(new byte[] { 10 });
+            if (!tcs.Task.Wait(timeoutMs)) throw new TimeoutException("peer did not answer the file list in time");
+            return tcs.Task.Result;
+        }
+        finally { _fileListTcs = null; }
+    }
+
+    /// <summary>Fetch one file from the peer's share root into destDir. Blocks
+    /// until the peer delivers, we verify (SHA-256) and write, or the timeout
+    /// hits. Fetches are serialized: one file on the wire at a time.</summary>
+    public (bool Ok, string Detail) FetchFile(string name, string destDir, int timeoutMs = 120_000)
+    {
+        lock (_fetchLock)
+        {
+            uint idx = (uint)Interlocked.Increment(ref _fetchSeq);
+            var tcs = new TaskCompletionSource<(bool, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingFetches[idx] = tcs;
+            _incoming = new IncomingFetch { DestDir = destDir };
+            try
+            {
+                byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+                if (nameBytes.Length > 1024) return (false, "file name too long");
+                byte[] cmd = new byte[5 + nameBytes.Length];
+                cmd[0] = 11;
+                BitConverter.TryWriteBytes(cmd.AsSpan(1), (uint)nameBytes.Length);
+                nameBytes.CopyTo(cmd, 5);
+                SendCmd(cmd);
+                if (!tcs.Task.Wait(timeoutMs)) return (false, "peer did not deliver in time");
+                return tcs.Task.Result;
+            }
+            catch (Exception ex) { return (false, "fetch failed: " + ex.Message); }
+            finally
+            {
+                _pendingFetches.TryRemove(idx, out _);
+                IncomingFetch? inc = _incoming;
+                _incoming = null;
+                try { inc?.Buf.Dispose(); } catch { }
+            }
+        }
+    }
+
+    /// <summary>State for one file being fetched FROM the peer (the S→C mirror
+    /// of the drop relay). At most one is in flight per connection — fetches
+    /// are serialized client- and server-side.</summary>
+    sealed class IncomingFetch
+    {
+        public string Name = "";
+        public string DestDir = "";
+        public long Size = -1;
+        public byte[]? Sha;
+        public readonly MemoryStream Buf = new();
+        public bool Aborted;
+    }
+
     void RecvLoop()
     {
         NetworkStream? ns = _ns;
@@ -335,13 +405,54 @@ public sealed class ScreenClient : IDisposable
                     continue;
                 }
 
-                byte[]? fmsg = _crypto.Decrypt(blob, AadFile);
-                if (fmsg != null && fmsg.Length >= 6 && fmsg[0] == 3) // file ack: [3][u32 idx][u8 ok]
+                byte[]? flist = _crypto.Decrypt(blob, AadFileList);
+                if (flist != null) { _fileListTcs?.TrySetResult(Encoding.UTF8.GetString(flist)); continue; }
+
+                byte[]? fdata = _crypto.Decrypt(blob, AadFileData); // incoming fetched-file chunks
+                if (fdata != null && fdata.Length >= 4)
                 {
-                    uint idx = BitConverter.ToUInt32(fmsg, 1);
-                    if (_pendingFileAcks.TryGetValue(idx, out TaskCompletionSource<bool>? tcs))
-                        tcs.TrySetResult(fmsg[5] != 0);
+                    int clen = BitConverter.ToInt32(fdata, 0);
+                    IncomingFetch? inc = _incoming;
+                    if (inc != null && clen > 0 && clen <= fdata.Length - 4)
+                    {
+                        if (inc.Buf.Length + clen > MaxSendFileBytes + 4096) inc.Aborted = true; // runaway guard
+                        else inc.Buf.Write(fdata, 4, clen);
+                    }
                     continue;
+                }
+
+                byte[]? fmsg = _crypto.Decrypt(blob, AadFile);
+                if (fmsg != null && fmsg.Length >= 1)
+                {
+                    byte fk = fmsg[0];
+                    if (fk == 3 && fmsg.Length >= 6) // [3][u32 idx][u8 ok]: ack for a file WE sent, or a fetch refusal
+                    {
+                        uint idx = BitConverter.ToUInt32(fmsg, 1);
+                        bool ok = fmsg[5] != 0;
+                        if (_pendingFileAcks.TryGetValue(idx, out TaskCompletionSource<bool>? tcs))
+                            tcs.TrySetResult(ok);
+                        else if (_pendingFetches.TryGetValue(idx, out TaskCompletionSource<(bool, string)>? ft))
+                            ft.TrySetResult(ok ? (true, "") : (false, "peer refused the file (missing, too large, or unsafe name)"));
+                        continue;
+                    }
+                    if (fk == 1 && fmsg.Length >= 49) // fetch Begin: [1][idx][nameLen][name][size][sha256]
+                    {
+                        int nameLen = BitConverter.ToInt32(fmsg, 5);
+                        if (nameLen > 0 && nameLen <= 1024 && fmsg.Length >= 49 + nameLen)
+                        {
+                            var inc = _incoming ?? new IncomingFetch();
+                            inc.Name = Encoding.UTF8.GetString(fmsg, 9, nameLen);
+                            inc.Size = BitConverter.ToInt64(fmsg, 9 + nameLen);
+                            inc.Sha = fmsg.AsSpan(17 + nameLen, 32).ToArray();
+                            _incoming = inc;
+                        }
+                        continue;
+                    }
+                    if (fk == 2 && fmsg.Length >= 5) // fetch End: verify + write + ack
+                    {
+                        CompleteIncomingFetch(BitConverter.ToUInt32(fmsg, 1));
+                        continue;
+                    }
                 }
 
                 reason = "message failed authentication — key mismatch or tampering";
@@ -353,6 +464,70 @@ public sealed class ScreenClient : IDisposable
             if (!_disposed) reason = "peer stopped streaming";
         }
         if (reason != null && !_disposed) Closed?.Invoke(reason);
+    }
+
+    /// <summary>Peer finished sending a fetched file: verify size + SHA-256,
+    /// write it locally (sanitized, collision-suffixed), ack, and complete the
+    /// waiter. Runs on the recv thread.</summary>
+    void CompleteIncomingFetch(uint idx)
+    {
+        IncomingFetch? inc = _incoming;
+        _incoming = null;
+        bool ok = false;
+        string detail = "";
+        try
+        {
+            if (inc == null) detail = "no fetch in flight";
+            else if (inc.Aborted) detail = "exceeded the size cap";
+            else if (inc.Sha == null || inc.Buf.Length != inc.Size) detail = $"size mismatch ({inc.Buf.Length} != {inc.Size})";
+            else if (!SHA256.HashData(inc.Buf.ToArray()).AsSpan().SequenceEqual(inc.Sha)) detail = "SHA-256 mismatch";
+            else
+            {
+                string safe = ScreenServer.SanitizeDropName(inc.Name);
+                if (safe.Length == 0) detail = "unsafe file name";
+                else
+                {
+                    string dir = string.IsNullOrWhiteSpace(inc.DestDir)
+                        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "OpenBorders")
+                        : inc.DestDir;
+                    string dest = UniqueIncomingPath(dir, safe);
+                    Directory.CreateDirectory(dir);
+                    File.WriteAllBytes(dest, inc.Buf.ToArray());
+                    ok = true;
+                    detail = Path.GetFileName(dest);
+                }
+            }
+        }
+        catch (Exception ex) { detail = "write failed: " + ex.Message; }
+        finally { try { inc?.Buf.Dispose(); } catch { } }
+        try
+        {
+            byte[] ack = new byte[6];
+            ack[0] = 3;
+            BitConverter.TryWriteBytes(ack.AsSpan(1), idx);
+            ack[5] = (byte)(ok ? 1 : 0);
+            NetworkStream? ns = _ns;
+            if (ns != null) SendEncrypted(ns, ack, AadFile);
+        }
+        catch { /* best effort */ }
+        if (_pendingFetches.TryGetValue(idx, out TaskCompletionSource<(bool, string)>? t))
+            t.TrySetResult((ok, detail));
+    }
+
+    /// <summary>Local write path for fetched files: " (1)" collision suffixing,
+    /// same rule as the drop relay's writer.</summary>
+    static string UniqueIncomingPath(string dir, string safe)
+    {
+        string path = Path.Combine(dir, safe);
+        int n = 1;
+        while (File.Exists(path))
+        {
+            string stem = Path.GetFileNameWithoutExtension(safe);
+            string ext = Path.GetExtension(safe);
+            path = Path.Combine(dir, $"{stem} ({n}){ext}");
+            n++;
+        }
+        return path;
     }
 
     void SendEncrypted(NetworkStream ns, byte[] plaintext, byte[] aad)

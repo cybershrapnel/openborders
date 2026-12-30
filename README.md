@@ -114,6 +114,14 @@ Listening-only for now: making OpenBorders appear as a real virtual
 audio *device* that apps render into needs a signed kernel driver —
 separate project, same bucket as true extended display.
 
+The viewer also has a **Files…** button: a remote file browser for the
+connected peer's share root (its drop folder). See what's there, pick a
+file, and it streams back over the same encrypted sideband — SHA-256
+verified, collision-suffixed into your own `Downloads\OpenBorders`.
+Dropped a file on one PC? Grab it from another. Same 100 MB cap, same
+name sanitizer — plus a path-containment check, so a fetch can never
+escape the share root.
+
 True OS-level "extended display" (the peer showing up as a real monitor)
 needs an IddCx virtual-display driver — a separate project.
 
@@ -168,6 +176,7 @@ input hooks off, real message pump) and verifies the whole stack:
 | 11b | Click-to-control: input commands injected on the host (move/key/button/wheel/release-all), gated while no view is active, + ping RTT probe echoed |
 | 12 | File-drop relay: byte-identical reassembly + SHA-256, name sanitizer (traversal/reserved names), collision suffixing |
 | 13 | Grid audio: host WASAPI loopback → normalized 16-bit stereo PCM → viewer (local tone guarantees signal on idle endpoints) |
+| 14 | Remote file browser: share-root listing, fetch byte-identity through SHA-256 + disk write, traversal refusal |
 
 Steps 8–11 run **before** the mesh (pure logic + loopback UDP) and every
 test config writes to a temp dir — the self-test can never touch your real

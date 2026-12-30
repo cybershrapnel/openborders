@@ -37,6 +37,7 @@ public sealed class ScreenViewForm : Form
     readonly Button _btnFit;
     readonly Button _btnControl;
     readonly Button _btnAudio;
+    readonly Button _btnFiles;
     readonly Label _status = new()
     {
         AutoSize = false,
@@ -60,6 +61,7 @@ public sealed class ScreenViewForm : Form
     WasapiOut? _audioOut;
     BufferedWaveProvider? _audioBuf;
     readonly object _audioLock = new();
+    FileBrowserForm? _fileBrowser;
     Rectangle _lastDst;   // where the current frame was drawn (input mapping)
     string _peerName = "";
     int _frameCount;
@@ -101,6 +103,10 @@ public sealed class ScreenViewForm : Form
         _btnAudio.Size = new Size(96, 28);
         _btnAudio.Click += (_, _) => ToggleAudio();
 
+        _btnFiles = Theme.FlatButton("Files…");
+        _btnFiles.Size = new Size(84, 28);
+        _btnFiles.Click += (_, _) => OpenFileBrowser();
+
         _cmbMachine.BackColor = Theme.Input;
         _cmbMachine.ForeColor = Theme.Fg;
         _cmbMonitor.BackColor = Theme.Input;
@@ -116,6 +122,7 @@ public sealed class ScreenViewForm : Form
         _topBar.Controls.Add(_btnFit);
         _topBar.Controls.Add(_btnControl);
         _topBar.Controls.Add(_btnAudio);
+        _topBar.Controls.Add(_btnFiles);
 
         // Control (phase 2): while enabled, mouse/keyboard on the picture are
         // forwarded to the peer and injected there.
@@ -449,6 +456,26 @@ public sealed class ScreenViewForm : Form
             _audioOut = null;
             _audioBuf = null;
         }
+    }
+
+    /// <summary>Remote file browser: list + pull files from the connected
+    /// peer's share root (its drop folder) into this machine's
+    /// Downloads\OpenBorders.</summary>
+    void OpenFileBrowser()
+    {
+        if (!_connected || _client == null)
+        {
+            _status.Text = "connect first, then browse files";
+            return;
+        }
+        if (_fileBrowser != null && !_fileBrowser.IsDisposed) { _fileBrowser.Activate(); return; }
+        string dest = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Downloads", "OpenBorders");
+        try { Directory.CreateDirectory(dest); } catch { /* best effort */ }
+        _fileBrowser = new FileBrowserForm(_client, dest);
+        _fileBrowser.FormClosed += (_, _) => _fileBrowser = null;
+        _fileBrowser.Show(this);
     }
 
     (ushort x, ushort y) ToNormalized(Point p)

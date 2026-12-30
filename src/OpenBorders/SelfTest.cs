@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using OpenBorders.Core;
@@ -654,6 +655,73 @@ public static class SelfTest
                     foreach (string s in step13) Console.WriteLine("      - " + s);
                     failures.AddRange(step13.Select(s => "step13: " + s));
                 }
+            }
+
+            // 14: remote file browser (pull side) — the viewer lists the
+            // host's share root (its drop folder) and fetches a file back:
+            // byte-identical after sha256 + disk write; traversal refused.
+            {
+                List<string> step14 = new();
+                string shareDir = Path.Combine(Path.GetTempPath(), "openborders-selftest", "share14");
+                string localDir = Path.Combine(Path.GetTempPath(), "openborders-selftest", "pulled14");
+                try { Directory.CreateDirectory(shareDir); Directory.CreateDirectory(localDir); } catch { }
+                byte[] payload = new byte[300_000];
+                System.Security.Cryptography.RandomNumberGenerator.Fill(payload);
+                File.WriteAllBytes(Path.Combine(shareDir, "report.bin"), payload);
+                File.WriteAllText(Path.Combine(shareDir, "note.txt"), "hello grid");
+                AppConfig fbCfg = new()
+                {
+                    MachineId = 17, MachineName = "SELFTEST-FETCH", Port = 15403,
+                    Key = "selftest-fetch-key-1234567890ab", FirstRun = false,
+                    SavePathOverride = TestConfigPath("fetch-host"),
+                };
+                ScreenServer? srv = null;
+                try
+                {
+                    srv = new ScreenServer(fbCfg);
+                    srv.FileDropDirectory = shareDir; // the share root for this test
+                    srv.Start();
+                    Thread.Sleep(200);
+
+                    ScreenClient cli = new("127.0.0.1", ScreenServer.PortFor(15403), fbCfg.Key);
+                    cli.Handshake(17);
+
+                    // listing: both seeded files visible with correct sizes
+                    string json = cli.RequestFileList();
+                    using (JsonDocument doc = JsonDocument.Parse(json))
+                    {
+                        var names = doc.RootElement.EnumerateArray()
+                            .Select(e => (n: e.GetProperty("n").GetString(), s: e.GetProperty("s").GetInt64()))
+                            .ToList();
+                        var rep = names.FirstOrDefault(x => x.n == "report.bin");
+                        var note = names.FirstOrDefault(x => x.n == "note.txt");
+                        if (rep.n == null) step14.Add("report.bin missing from listing");
+                        else if (rep.s != payload.Length) step14.Add($"report.bin size {rep.s} != {payload.Length}");
+                        if (note.n == null) step14.Add("note.txt missing from listing");
+                    }
+
+                    // fetch: byte-identical roundtrip through sha256 + disk
+                    var (ok, detail) = cli.FetchFile("report.bin", localDir);
+                    if (!ok) step14.Add("fetch failed: " + detail);
+                    else
+                    {
+                        string saved = Path.Combine(localDir, "report.bin");
+                        if (!File.Exists(saved)) step14.Add("fetched file not on disk");
+                        else if (!File.ReadAllBytes(saved).AsSpan().SequenceEqual(payload)) step14.Add("fetched bytes differ");
+                    }
+
+                    // traversal: the sanitizer strips directories, and anything
+                    // that does not resolve inside the share root is refused
+                    var (tok, _) = cli.FetchFile("../../Windows/win.ini", localDir);
+                    if (tok) step14.Add("traversal fetch was NOT refused");
+
+                    cli.Dispose();
+                }
+                catch (Exception ex) { step14.Add("exception: " + ex.Message); }
+                finally { srv?.Dispose(); }
+                Console.WriteLine((step14.Count == 0 ? "PASS" : "FAIL") + "  step14: remote file browser (list share root -> fetch -> sha256 -> disk + traversal refusal)");
+                foreach (string s in step14) Console.WriteLine("      - " + s);
+                failures.AddRange(step14.Select(s => "step14: " + s));
             }
 
             sa.Start(installInputHooks: false);

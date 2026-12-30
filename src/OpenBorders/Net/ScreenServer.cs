@@ -58,6 +58,8 @@ public sealed class ScreenServer : IDisposable
     static readonly byte[] AadPing = "ob-screen-ping"u8.ToArray();
     static readonly byte[] AadAudioHdr = "ob-audio-hdr"u8.ToArray();
     static readonly byte[] AadAudioData = "ob-audio-data"u8.ToArray();
+    static readonly byte[] AadFileList = "ob-screen-filelist"u8.ToArray();
+    const int FetchChunkSize = 256 * 1024; // fetched-file chunks mirror the drop relay
 
     static readonly ImageCodecInfo JpegCodec =
         ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
@@ -113,6 +115,9 @@ public sealed class ScreenServer : IDisposable
         object sendLock = new();
         CancellationTokenSource? capCts = null;
         CancellationTokenSource? audioCts = null;
+        object fetchSendLock = new();                  // one fetched file on the wire at a time
+        TaskCompletionSource<bool>? fetchAckTcs = null; // viewer ack for the in-flight fetch
+        uint fetchSeq = 0;                              // per-connection fetch correlation index
         int viewMonitor = -1;  // monitor this peer is viewing (input target); -1 = none
         bool gotInput = false; // peer sent input? (governs release-on-disconnect)
         try
@@ -169,7 +174,12 @@ public sealed class ScreenServer : IDisposable
                     byte[]? fdata = _crypto.Decrypt(blob, AadFileData);
                     if (fdata != null) { HandleFileDropChunk(drop, fdata); continue; }
                     byte[]? fmeta = _crypto.Decrypt(blob, AadFile);
-                    if (fmeta != null) { HandleFileDropMeta(drop, fmeta, ns, sendLock); continue; }
+                    if (fmeta != null)
+                    {
+                        if (fmeta.Length >= 6 && fmeta[0] == 3) { fetchAckTcs?.TrySetResult(fmeta[5] != 0); continue; } // viewer acked a fetched file
+                        HandleFileDropMeta(drop, fmeta, ns, sendLock);
+                        continue;
+                    }
                     break; // not decryptable under any known AAD: tamper / desync
                 }
                 if (cmd.Length > MaxCmdLen) break;
@@ -185,6 +195,90 @@ public sealed class ScreenServer : IDisposable
                     continue;
                 }
                 if (kind == 9) { audioCts?.Cancel(); audioCts = null; continue; } // stop audio
+                if (kind == 10) { SendFileList(ns, sendLock); continue; } // file browser: list the share root
+                if (kind == 11 && cmd.Length >= 5) // file fetch: [11][u32 nameLen][name]
+                {
+                    int nameLen = BitConverter.ToInt32(cmd, 1);
+                    if (nameLen > 0 && nameLen <= cmd.Length - 5)
+                    {
+                        string rawName = System.Text.Encoding.UTF8.GetString(cmd, 5, nameLen);
+                        uint idx = ++fetchSeq;
+                        _ = Task.Run(() =>
+                        {
+                            void Refuse(string why)
+                            {
+                                StatusMessage?.Invoke("file fetch refused: " + why);
+                                try { SendFileAck(ns, sendLock, idx, false); } catch { /* peer gone */ }
+                            }
+                            try
+                            {
+                                // Resolve under the share root (the drop folder) —
+                                // sanitized name + containment check: a fetch can
+                                // never escape the root, and missing files refuse.
+                                string root = EffectiveDropDir;
+                                string safe = SanitizeDropName(rawName);
+                                string rootFull = Path.GetFullPath(root);
+                                string full = Path.GetFullPath(Path.Combine(root, safe));
+                                if (safe.Length == 0 ||
+                                    !full.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                                { Refuse($"unsafe name '{rawName}'"); return; }
+                                if (!File.Exists(full)) { Refuse($"'{rawName}' not found"); return; }
+                                FileInfo fi = new(full);
+                                if (fi.Length > MaxFileDropBytes) { Refuse($"'{safe}' too large"); return; }
+
+                                lock (fetchSendLock) // one file on the wire at a time per connection
+                                {
+                                    try
+                                    {
+                                        byte[] hash;
+                                        using (FileStream fs = new(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                                            hash = SHA256.HashData(fs);
+                                        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                                        fetchAckTcs = tcs;
+                                        try
+                                        {
+                                            // Begin mirrors the drop relay: [1][idx][nameLen][name][size][sha256]
+                                            byte[] nameBytes = System.Text.Encoding.UTF8.GetBytes(safe);
+                                            byte[] begin = new byte[49 + nameBytes.Length];
+                                            begin[0] = 1;
+                                            BitConverter.TryWriteBytes(begin.AsSpan(1), idx);
+                                            BitConverter.TryWriteBytes(begin.AsSpan(5), (uint)nameBytes.Length);
+                                            nameBytes.CopyTo(begin, 9);
+                                            BitConverter.TryWriteBytes(begin.AsSpan(9 + nameBytes.Length), fi.Length);
+                                            hash.CopyTo(begin, 17 + nameBytes.Length);
+                                            lock (sendLock) { byte[] bb = _crypto.Encrypt(begin, AadFile); WriteLen(ns, bb.Length); ns.Write(bb, 0, bb.Length); }
+
+                                            using (FileStream fs = new(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                                            {
+                                                byte[] buf = new byte[FetchChunkSize];
+                                                int read;
+                                                while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                                                {
+                                                    byte[] chunk = new byte[4 + read];
+                                                    BitConverter.TryWriteBytes(chunk, (uint)read);
+                                                    Buffer.BlockCopy(buf, 0, chunk, 4, read);
+                                                    lock (sendLock) { byte[] cb = _crypto.Encrypt(chunk, AadFileData); WriteLen(ns, cb.Length); ns.Write(cb, 0, cb.Length); }
+                                                }
+                                            }
+
+                                            byte[] end = new byte[5];
+                                            end[0] = 2;
+                                            BitConverter.TryWriteBytes(end.AsSpan(1), idx);
+                                            lock (sendLock) { byte[] eb = _crypto.Encrypt(end, AadFile); WriteLen(ns, eb.Length); ns.Write(eb, 0, eb.Length); }
+                                            StatusMessage?.Invoke($"file fetch: sending '{safe}' ({fi.Length} bytes)");
+                                            if (!tcs.Task.Wait(60_000)) StatusMessage?.Invoke($"file fetch '{safe}': viewer never acked");
+                                            else StatusMessage?.Invoke(tcs.Task.Result ? $"file fetch '{safe}': viewer saved it" : $"file fetch '{safe}': viewer rejected it");
+                                        }
+                                        finally { fetchAckTcs = null; }
+                                    }
+                                    catch (Exception ex) { Refuse("send failed: " + ex.Message); }
+                                }
+                            }
+                            catch (Exception ex) { Refuse(ex.Message); }
+                        });
+                    }
+                    continue;
+                }
                 if (kind == 1 && cmd.Length >= 5)
                 {
                     int mi = BitConverter.ToInt32(cmd, 1);
@@ -469,6 +563,25 @@ public sealed class ScreenServer : IDisposable
     //      Ack    S→C  Enc([3][u32 fileIndex][u8 ok],                    "ob-screen-file")
     // Files transfer sequentially (Begin/Chunk…/End per file); the peer writes
     // each completed file to its Downloads\OpenBorders after a SHA-256 check.
+
+    /// <summary>Remote file browser: top-level listing of the share root
+    /// (the drop folder) as JSON — the viewer's Files… dialog renders it.</summary>
+    void SendFileList(NetworkStream ns, object sendLock)
+    {
+        try
+        {
+            string root = EffectiveDropDir;
+            Directory.CreateDirectory(root);
+            var items = Directory.EnumerateFiles(root)
+                .Select(p => new FileInfo(p))
+                .OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(f => new { n = f.Name, s = f.Length, t = f.LastWriteTimeUtc.Ticks })
+                .ToList();
+            byte[] blob = _crypto.Encrypt(JsonSerializer.SerializeToUtf8Bytes(items), AadFileList);
+            lock (sendLock) { WriteLen(ns, blob.Length); ns.Write(blob, 0, blob.Length); }
+        }
+        catch (Exception ex) { StatusMessage?.Invoke("file list failed: " + ex.Message); }
+    }
 
     void HandleFileDropMeta(FileDrop drop, byte[] msg, NetworkStream ns, object sendLock)
     {
