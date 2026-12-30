@@ -51,10 +51,10 @@ Key files in `re/decompiled/mwb-main/`:
 - **15100** = clipboard server (`BasePort` in SharedConst) — separate sockets
   per peer for clipboard traffic.
 - **15101** = message/input server — all mouse/keyboard/focus traffic.
-- Confirmed live on this PC via netstat while MWB was running: listening on
-  both; established connections to peers `192.168.1.109`, `192.168.1.111`,
-  `192.168.7.109`, `192.168.7.216` (this PC is dual-homed `192.168.1.214` /
-  `192.168.7.214`). All inter-PC input traffic observed on 15101.
+- Confirmed live via netstat while MWB was running: listening on both;
+  established connections to several peers across two subnets (the dev
+  machine was dual-homed on both). All inter-PC input traffic observed on
+  15101.
 
 OpenBorders uses a single port **15200** for everything (input + focus +
 clipboard packets share the encrypted mesh) — one connection per peer instead
