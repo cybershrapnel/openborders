@@ -122,4 +122,26 @@ internal static class Theme
     {
         BackColor = Card,
     };
+
+    /// <summary>Shrink a form to fit the current monitor's working area and
+    /// re-center it, so a tall settings page or wide hub never pushes its
+    /// buttons off-screen on a small or heavily scaled display. No-op when it
+    /// fits (the configured start position is kept).</summary>
+    public static void ClampToWorkingArea(Form f)
+    {
+        try
+        {
+            Rectangle wa = Screen.FromControl(f).WorkingArea;
+            Size want = f.Size;
+            if (want.Width > wa.Width) want.Width = wa.Width;
+            if (want.Height > wa.Height) want.Height = wa.Height;
+            if (want == f.Size) return;
+            f.Size = want; // MinimumSize (if any) still wins — WinForms clamps up
+            f.StartPosition = FormStartPosition.Manual;
+            f.Location = new Point(
+                wa.X + Math.Max(0, (wa.Width - f.Width) / 2),
+                wa.Y + Math.Max(0, (wa.Height - f.Height) / 2));
+        }
+        catch { /* never break a form over cosmetics */ }
+    }
 }

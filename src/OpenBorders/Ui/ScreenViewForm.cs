@@ -21,11 +21,11 @@ public sealed class ScreenViewForm : Form
     readonly FlowLayoutPanel _topBar = new()
     {
         Dock = DockStyle.Top,
-        Height = 48,
+        AutoSize = true, // grows when buttons wrap — they can never clip
         BackColor = Theme.Bar,
         FlowDirection = FlowDirection.LeftToRight,
-        WrapContents = false,
-        Padding = new Padding(12, 10, 12, 0),
+        WrapContents = true,
+        Padding = new Padding(12, 10, 12, 8),
     };
     readonly Panel _statusBar = new() { Dock = DockStyle.Bottom, Height = 28, BackColor = Theme.Bar };
     readonly CanvasPanel _canvas = new() { Dock = DockStyle.Fill, BackColor = Theme.Bg };
@@ -58,6 +58,7 @@ public sealed class ScreenViewForm : Form
     int _frameCount;
     int _lastFpsCount;
     int _fpsTick;
+    long _lastBytesCount;
 
     public ScreenViewForm(AppConfig cfg)
     {
@@ -142,6 +143,7 @@ public sealed class ScreenViewForm : Form
 
         _paintTimer.Tick += PaintTick;
         _paintTimer.Start();
+        Theme.ClampToWorkingArea(this); // small/scaled screens: keep the bars on-display
         FormClosed += (_, _) => Dispose();
     }
 
@@ -233,6 +235,7 @@ public sealed class ScreenViewForm : Form
             }
         }
         _connected = true;
+        _lastBytesCount = 0; // fresh client => its byte counter starts at zero
         _peerName = peer.Name;
         _controlOn = false;
         _btnControl.Text = "Control";
@@ -429,14 +432,23 @@ public sealed class ScreenViewForm : Form
         if (++_fpsTick >= 30) // ~1 s at 33 ms
         {
             _fpsTick = 0;
+            // 1 Hz latency probe while connected (the peer echoes the timestamp).
+            ScreenClient? cli = _client;
+            if (_connected && cli != null)
+            {
+                try { cli.SendPing(); } catch { /* stream dying — Closed reports it */ }
+            }
             int fps = _frameCount - _lastFpsCount;
             _lastFpsCount = _frameCount;
+            long bytes = cli?.BytesReceived ?? 0;
+            long dBytes = Math.Max(0, bytes - _lastBytesCount);
+            _lastBytesCount = bytes;
             if (_connected && fps > 0)
             {
+                double rtt = cli?.LastRttMs ?? -1;
                 Bitmap? b = CurrentFrame();
-                _status.Text = b != null
-                    ? $"{fps} fps · {b.Width}x{b.Height} · {_fitLabel()}"
-                    : $"{fps} fps";
+                string stats = $"{fps} fps · {dBytes / 1024} KB/s" + (rtt >= 0 ? $" · {rtt:0} ms" : "");
+                _status.Text = b != null ? $"{stats} · {b.Width}x{b.Height} · {_fitLabel()}" : stats;
             }
         }
     }

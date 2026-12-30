@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using OpenBorders.Core;
 using OpenBorders.Net;
 
@@ -17,6 +18,9 @@ public sealed class TrayApp : ApplicationContext
     private Session? _session;
     private bool _exiting;
     private readonly System.Collections.Concurrent.ConcurrentQueue<string> _dropBalloons = new();
+    // Set when a "received" balloon shows; clicking that balloon opens the
+    // folder the file landed in (one-shot — cleared on click).
+    private string? _pendingOpenDir;
 
     public TrayApp(AppConfig cfg)
     {
@@ -31,6 +35,18 @@ public sealed class TrayApp : ApplicationContext
             Visible = true,
         };
         _tray.DoubleClick += (_, _) => ShowMain();
+        _tray.BalloonTipClicked += (_, _) =>
+        {
+            string? dir = _pendingOpenDir;
+            _pendingOpenDir = null;
+            if (dir == null) return;
+            try
+            {
+                Directory.CreateDirectory(dir);
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = false });
+            }
+            catch { /* best effort */ }
+        };
 
         _menu.Items.Add(new ToolStripLabel("OpenBorders"));
         _menu.Items.Add(new ToolStripSeparator());
@@ -295,7 +311,8 @@ public sealed class TrayApp : ApplicationContext
     };
 
     /// <summary>Surface file-drop results as tray balloons — terminal events
-    /// only, so one file = one balloon (not started + received).</summary>
+    /// only, so one file = one balloon (not started + received). A "received"
+    /// balloon arms the click-to-open-folder action.</summary>
     private void DrainDropBalloons()
     {
         while (_dropBalloons.TryDequeue(out string? msg))
@@ -303,6 +320,8 @@ public sealed class TrayApp : ApplicationContext
             if (msg.Contains("received") || msg.Contains("refused") || msg.Contains("rejected")
                 || msg.Contains("failed") || msg.Contains("aborted"))
             {
+                if (msg.Contains("received"))
+                    _pendingOpenDir = _session?.ScreenServer?.EffectiveDropDir;
                 try { _tray.ShowBalloonTip(4000, "OpenBorders", msg, ToolTipIcon.Info); }
                 catch { /* tray gone during shutdown */ }
             }

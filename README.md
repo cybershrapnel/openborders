@@ -89,7 +89,12 @@ viewer connection.
 shipped to that machine over the same encrypted sideband (256 KiB chunks,
 SHA-256 verified) and land in its `Downloads\OpenBorders` folder — names are
 sanitized so nothing can escape that directory. 100 MB per file, same cap as
-MWB.
+MWB. Clicking a "file received" tray balloon opens the folder it landed in.
+
+**Live stats:** the viewer's status bar shows fps, KB/s and round-trip
+latency (a 1 Hz ping probe the peer echoes verbatim) next to the current
+resolution — you can see how good the stream is before driving it. Toolbars
+wrap instead of clipping at any window size or display scaling.
 
 True OS-level "extended display" (the peer showing up as a real monitor)
 needs an IddCx virtual-display driver — a separate project.
@@ -142,6 +147,8 @@ input hooks off, real message pump) and verifies the whole stack:
 | 10 | LAN pairing E2E on loopback: real pairing window, join installs key + id/side, re-pair updates in place, wrong-pairId denied, broadcast discovery |
 | 10e | Slot assignment: joiner gets the first FREE id and side when earlier slots are taken |
 | 11 | Virtual screens: real monitor capture → encrypted sideband stream → JPEG decode + wrong-key refusal at the hello gate |
+| 11b | Click-to-control: input commands injected on the host (move/key/button/wheel/release-all), gated while no view is active, + ping RTT probe echoed |
+| 12 | File-drop relay: byte-identical reassembly + SHA-256, name sanitizer (traversal/reserved names), collision suffixing |
 
 Steps 8–11 run **before** the mesh (pure logic + loopback UDP) and every
 test config writes to a temp dir — the self-test can never touch your real

@@ -32,6 +32,8 @@ public sealed class MainForm : Form
         Dock = DockStyle.Fill,
         TextAlign = ContentAlignment.MiddleRight,
         ForeColor = Dim,
+        BackColor = BarBg,
+        AutoEllipsis = true,
         Font = new Font("Segoe UI", 9f),
         Padding = new Padding(0, 0, 14, 0),
         Text = "…",
@@ -58,11 +60,12 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 2,
+            RowCount = 3,
             BackColor = Bg,
         };
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 62f));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));
 
         _matrix = new MatrixPanel { Dock = DockStyle.Fill };
         _matrix.SetMonitors(_monitors);
@@ -71,24 +74,19 @@ public sealed class MainForm : Form
         _matrix.PairOnSide += _ => _tray.ShowPairHost();
         _matrix.FocusRequested += id => _tray.FocusMachine(id);
 
-        // Bottom bar: action buttons left, live status right.
-        TableLayoutPanel bar = new()
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 1,
-            BackColor = BarBg,
-        };
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 330f));
-
+        // Bottom: action-button row, then a full-width status strip. The old
+        // layout gave status a fixed 330 px column and let the button row
+        // clip — "Exit" fell off the right edge at narrow widths or high DPI.
+        // The button row now WRAPS (auto-sized row) and the strip spans the
+        // full width, so no button can be cut off at any size or scaling.
         FlowLayoutPanel buttons = new()
         {
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Padding = new Padding(12, 15, 0, 0),
+            WrapContents = true,
+            Padding = new Padding(12, 10, 12, 2),
             Margin = new Padding(0),
+            BackColor = BarBg,
         };
         buttons.Controls.Add(MakeButton("Pair new PC…", (_, _) => _tray.ShowPairHost()));
         buttons.Controls.Add(MakeButton("Join a PC…", (_, _) => _tray.ShowPairJoin()));
@@ -97,11 +95,12 @@ public sealed class MainForm : Form
         buttons.Controls.Add(MakeButton("Settings…", (_, _) => _tray.ShowSetup()));
         buttons.Controls.Add(MakeButton("Exit", (_, _) => { _reallyClose = true; _tray.ExitApp(); }));
 
-        bar.Controls.Add(buttons, 0, 0);
-        bar.Controls.Add(_status, 1, 0);
         root.Controls.Add(_matrix, 0, 0);
-        root.Controls.Add(bar, 0, 1);
+        root.Controls.Add(buttons, 0, 1);
+        root.Controls.Add(_status, 0, 2);
         Controls.Add(root);
+
+        Theme.ClampToWorkingArea(this); // small/scaled screens: never push the bar off-display
 
         _timer.Tick += Tick;
         _timer.Start();
@@ -114,7 +113,7 @@ public sealed class MainForm : Form
         {
             Text = text,
             AutoSize = true,
-            Padding = new Padding(13, 6, 13, 6),
+            Padding = new Padding(11, 5, 11, 5),
             Margin = new Padding(0, 0, 8, 0),
             FlatStyle = FlatStyle.Flat,
             BackColor = BtnFill,

@@ -278,6 +278,8 @@ viewer (ScreenClient)                        host (ScreenServer)
   │ ◀──────── len | Enc(monitor list JSON, "ob-screen-ack") │  nothing leaks
   │ ── len | Enc([1=view][u32 monitorIdx], "ob-screen-cmd") ▶ │
   │ ◀──────── len | Enc(jpeg, "ob-screen-frame") ─────────── │  ~20 fps, q65
+  │ ── len | Enc([u64 tick], "ob-screen-ping") ─────────▶ │  1 Hz latency probe:
+  │ ◀──────── len | Enc([u64 tick], "ob-screen-ping") ─── │  peer echoes verbatim (RTT ms)
   │ ── len | Enc([3=move][u16 xN][u16 yN], "ob-screen-cmd") ▶ │  click-to-control:
   │ ── len | Enc([4=button]/[5=wheel]/[6=key]/[7=release]) ▶ │  injected on host
   │ ── len | Enc([1=begin][idx][name][size][sha256], file) ▶ │
@@ -321,6 +323,10 @@ viewer (ScreenClient)                        host (ScreenServer)
   `%USERPROFILE%\Downloads\OpenBorders` (collision → `" (1)"` suffix), then
   acks `[3][u32 fileIndex][u8 ok]` under `ob-screen-file`. 100 MB per-file
   cap (MWB parity); refused files are never written.
+- **Latency probe:** while connected the viewer pings at 1 Hz — `[u64
+  TickCount64]` under AAD `ob-screen-ping`; the host echoes the bytes
+  verbatim and the viewer shows the round trip in milliseconds next to
+  fps/KB-s. Self-test step 11b asserts the echo comes back.
 - **Firewall:** `Program.cs` adds a best-effort rule for the sideband port
   alongside the grid/pairing rules.
 - Not part of the mesh protocol: no new `PacketType`s, no topology exchange —

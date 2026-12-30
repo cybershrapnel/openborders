@@ -24,6 +24,8 @@ namespace OpenBorders.Net;
 ///   C→S cmd:   len | Enc(cmd,                       aad "ob-screen-cmd")
 ///              cmd: 0=quit | 1=view + u32 monitorIndex | 2=stop
 ///   S→C frame: len | Enc(jpeg,                      aad "ob-screen-frame")
+///   C↔S ping:  len | Enc([u64 tickCount64],          aad "ob-screen-ping")
+///              (viewer probes RTT at 1 Hz; the peer echoes the bytes verbatim)
 ///
 /// The encrypted hello is the auth gate: a peer without the grid key gets
 /// nothing — not even the monitor list. v1 scope: one capture task per
@@ -49,6 +51,7 @@ public sealed class ScreenServer : IDisposable
     static readonly byte[] AadFrame = "ob-screen-frame"u8.ToArray();
     static readonly byte[] AadFile = "ob-screen-file"u8.ToArray();
     static readonly byte[] AadFileData = "ob-screen-filedata"u8.ToArray();
+    static readonly byte[] AadPing = "ob-screen-ping"u8.ToArray();
 
     static readonly ImageCodecInfo JpegCodec =
         ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
@@ -153,7 +156,9 @@ public sealed class ScreenServer : IDisposable
                 byte[]? cmd = _crypto.Decrypt(blob, AadCmd);
                 if (cmd == null || cmd.Length < 1)
                 {
-                    // Not a command — try the file-drop messages.
+                    // Not a command — ping echo (latency probe), then file-drop.
+                    byte[]? ping = _crypto.Decrypt(blob, AadPing);
+                    if (ping != null) { SendPingEcho(ns, ping, sendLock); continue; }
                     byte[]? fdata = _crypto.Decrypt(blob, AadFileData);
                     if (fdata != null) { HandleFileDropChunk(drop, fdata); continue; }
                     byte[]? fmeta = _crypto.Decrypt(blob, AadFile);
@@ -441,9 +446,29 @@ public sealed class ScreenServer : IDisposable
         catch { /* peer vanished */ }
     }
 
+    /// <summary>Latency-probe echo: send the timestamped payload straight
+    /// back under the ping AAD; the viewer computes RTT from its own clock.</summary>
+    void SendPingEcho(NetworkStream ns, byte[] payload, object sendLock)
+    {
+        try
+        {
+            byte[] blob = _crypto.Encrypt(payload, AadPing);
+            lock (sendLock)
+            {
+                WriteLen(ns, blob.Length);
+                ns.Write(blob, 0, blob.Length);
+            }
+        }
+        catch { /* peer vanished */ }
+    }
+
     string ResolveDropDir() => FileDropDirectory
         ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                        "Downloads", "OpenBorders");
+
+    /// <summary>Effective drop folder (configured value, or the default
+    /// Downloads\OpenBorders). Used by the tray's "open folder" balloon action.</summary>
+    public string EffectiveDropDir => ResolveDropDir();
 
     /// <summary>Strip directories, replace invalid chars, trim Win32-hostile
     /// trailing dots/spaces, cap length, and neutralize reserved device names.

@@ -37,9 +37,11 @@ public sealed class SetupForm : Form
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(560, 716);
+        AutoScroll = true; // short working area => scroll instead of hiding buttons
 
         BuildUi(cfg);
 
+        Theme.ClampToWorkingArea(this); // small/scaled screens: keep Save reachable
         _copyTimer.Tick += (_, _) => { _btnCopy.Text = "Copy"; _copyTimer.Stop(); };
     }
 

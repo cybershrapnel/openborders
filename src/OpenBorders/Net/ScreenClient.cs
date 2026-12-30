@@ -30,6 +30,7 @@ public sealed class ScreenClient : IDisposable
     static readonly byte[] AadFrame = "ob-screen-frame"u8.ToArray();
     static readonly byte[] AadFile = "ob-screen-file"u8.ToArray();
     static readonly byte[] AadFileData = "ob-screen-filedata"u8.ToArray();
+    static readonly byte[] AadPing = "ob-screen-ping"u8.ToArray();
     const int MaxFrameLen = 8 * 1024 * 1024;
     const int FileChunkSize = 256 * 1024;
     const long MaxSendFileBytes = 100L * 1024 * 1024; // MWB-parity cap
@@ -47,6 +48,12 @@ public sealed class ScreenClient : IDisposable
     /// <summary>Peer's monitors (valid after a successful Handshake).</summary>
     public MonitorInfo[] Monitors { get; private set; } = Array.Empty<MonitorInfo>();
     public long FramesReceived;
+    /// <summary>JPEG bytes received — feeds the viewer's KB/s readout.</summary>
+    public long BytesReceived;
+    /// <summary>Last round-trip time in ms from a ping echo; -1 until one lands.
+    /// (Not volatile — C# forbids it on double; x64 64-bit reads/writes are
+    /// atomic in practice and this only feeds a status readout.)</summary>
+    public double LastRttMs = -1;
     public bool IsConnected => !_disposed && _tcp is { Connected: true };
 
     public ScreenClient(string host, int port, string gridKey)
@@ -255,6 +262,16 @@ public sealed class ScreenClient : IDisposable
         SendEncrypted(ns, cmd, AadCmd);
     }
 
+    /// <summary>Latency probe: the peer echoes the timestamp verbatim under
+    /// "ob-screen-ping"; LastRttMs then carries the measured round trip.</summary>
+    public void SendPing()
+    {
+        NetworkStream ns = _ns ?? throw new InvalidOperationException("not connected");
+        byte[] payload = new byte[8];
+        BitConverter.TryWriteBytes(payload, Environment.TickCount64);
+        SendEncrypted(ns, payload, AadPing);
+    }
+
     void RecvLoop()
     {
         NetworkStream? ns = _ns;
@@ -272,7 +289,17 @@ public sealed class ScreenClient : IDisposable
                 if (frame != null)
                 {
                     FramesReceived++;
+                    BytesReceived += frame.Length;
                     Frame?.Invoke(frame);
+                    continue;
+                }
+
+                byte[]? ping = _crypto.Decrypt(blob, AadPing);
+                if (ping != null && ping.Length >= 8)
+                {
+                    long t0 = BitConverter.ToInt64(ping, 0);
+                    double rtt = Environment.TickCount64 - t0;
+                    LastRttMs = rtt >= 0 ? Math.Min(rtt, 60000) : 0;
                     continue;
                 }
 

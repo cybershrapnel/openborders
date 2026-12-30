@@ -458,6 +458,14 @@ public static class SelfTest
                             if (!all.Contains("release")) step11.Add("release-all missing");
                         }
                     }
+                    // Latency probe: the ping echo must come back (RTT sample).
+                    try
+                    {
+                        ctl.SendPing();
+                        for (int i = 0; i < 30 && ctl.LastRttMs < 0; i++) Thread.Sleep(100);
+                        if (ctl.LastRttMs < 0) step11.Add("ping echo never came back");
+                    }
+                    catch (Exception ex) { step11.Add("ping failed: " + ex.Message); }
                     ctl.Dispose(); // disconnect => host must release any held input
                     Thread.Sleep(200);
 
