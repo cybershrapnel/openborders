@@ -16,6 +16,7 @@ public sealed class TrayApp : ApplicationContext
     private AppConfig _cfg;
     private Session? _session;
     private bool _exiting;
+    private readonly System.Collections.Concurrent.ConcurrentQueue<string> _dropBalloons = new();
 
     public TrayApp(AppConfig cfg)
     {
@@ -71,7 +72,7 @@ public sealed class TrayApp : ApplicationContext
         _tray.ContextMenuStrip = _menu;
 
         _uiTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-        _uiTimer.Tick += (_, _) => RefreshTooltip();
+        _uiTimer.Tick += (_, _) => { RefreshTooltip(); DrainDropBalloons(); };
         _uiTimer.Start();
 
         StartSession();
@@ -139,6 +140,11 @@ public sealed class TrayApp : ApplicationContext
             _tray.ShowBalloonTip(5000, "OpenBorders", $"Failed to start: {ex.Message}", ToolTipIcon.Error);
             Session.Log("session start failed: " + ex);
         }
+        // File-drop activity surfaces as a tray balloon (the session already
+        // logs every StatusMessage; the queue + timer drain keeps
+        // ShowBalloonTip on the UI thread).
+        if (_session?.ScreenServer != null)
+            _session.ScreenServer.StatusMessage += msg => _dropBalloons.Enqueue(msg);
         RebuildSwitchMenu();
         RefreshTooltip();
     }
@@ -287,6 +293,21 @@ public sealed class TrayApp : ApplicationContext
         (_, 0) => n.GridX > 0 ? "far right" : "far left",
         _ => $"cell {n.GridX},{n.GridY}",
     };
+
+    /// <summary>Surface file-drop results as tray balloons — terminal events
+    /// only, so one file = one balloon (not started + received).</summary>
+    private void DrainDropBalloons()
+    {
+        while (_dropBalloons.TryDequeue(out string? msg))
+        {
+            if (msg.Contains("received") || msg.Contains("refused") || msg.Contains("rejected")
+                || msg.Contains("failed") || msg.Contains("aborted"))
+            {
+                try { _tray.ShowBalloonTip(4000, "OpenBorders", msg, ToolTipIcon.Info); }
+                catch { /* tray gone during shutdown */ }
+            }
+        }
+    }
 
     private void RefreshTooltip()
     {

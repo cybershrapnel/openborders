@@ -324,6 +324,7 @@ public sealed class ScreenViewForm : Form
         _btnControl.Text = _controlOn ? "Control: ON" : "Control";
         _btnControl.BackColor = _controlOn ? Theme.Green : Theme.CardHi;
         _btnControl.ForeColor = _controlOn ? Theme.Input : Theme.Fg;
+        _canvas.HideCursor = _controlOn; // local pointer hides over the picture while controlling
         _status.Text = _controlOn
             ? $"control ON — mouse/keyboard go to {_peerName}; click the picture to give it focus"
             : "control off";
@@ -487,8 +488,33 @@ public sealed class ScreenViewForm : Form
     }
 }
 
-/// <summary>WinForms Panel hides DoubleBuffered; a subclass can set it.</summary>
+/// <summary>WinForms Panel hides DoubleBuffered; a subclass can set it. Also
+/// owns cursor hiding while Control is ON: WM_SETCURSOR + SetCursor(NULL)
+/// makes the local pointer vanish over the picture so it never occludes the
+/// remote screen (the remote cursor in the video feed is the truth then).
+/// Moving onto any other control restores the normal cursor automatically —
+/// every cursor change goes through WM_SETCURSOR.</summary>
 sealed class CanvasPanel : Panel
 {
     public CanvasPanel() { DoubleBuffered = true; }
+
+    /// <summary>True while the Control toggle is ON.</summary>
+    public bool HideCursor;
+
+    const int WM_SETCURSOR = 0x0020;
+    const int HTCLIENT = 0x0001;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr SetCursor(IntPtr hCursor);
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_SETCURSOR && HideCursor && ((int)m.WParam.ToInt64() & 0xFFFF) == HTCLIENT)
+        {
+            SetCursor(IntPtr.Zero); // hidden until the next WM_SETCURSOR (next mouse move)
+            m.Result = (IntPtr)1;   // "cursor handled by this window"
+            return;
+        }
+        base.WndProc(ref m);
+    }
 }

@@ -28,7 +28,7 @@ One process, one tray app. Five kinds of execution context:
 │   • Driven mode: suppress local input, forward to the driver        │
 │                                                                     │
 │  CLIPBOARD STA THREAD (Core/ClipboardSync.cs)                       │
-│   • polls local clipboard every 350 ms (all Clipboard COM here)     │
+│   • event-driven: WM_CLIPBOARDUPDATE wakes the STA thread (COM here) │
 │   • drains an action queue: remote applies, self-test pushes        │
 │                                                                     │
 │  INJECTION (Injector.cs) — called FROM whatever thread received a   │
@@ -52,13 +52,13 @@ class header.
 | Component | File | Responsibility |
 |---|---|---|
 | `Program` | `Program.cs` | entry; `--selftest`; single-instance mutex per port; first-run → wizard; else tray; best-effort firewall rules (TCP grid port + screen sideband + UDP 15201) at startup |
-| `TrayApp` | `Ui/TrayApp.cs` | notify icon, menu (status, switch-to, All-mode, clipboard toggle, **Pair new PC / Join a PC / Rotate key / Virtual screens**, setup, exit); 1 s UI refresh; rebuilds Session on config save |
+| `TrayApp` | `Ui/TrayApp.cs` | notify icon, menu (status, switch-to, All-mode, clipboard toggle, **Pair new PC / Join a PC / Rotate key / Virtual screens**, setup, exit); 1 s UI refresh; file-drop result tray balloons (queue + timer drain keeps ShowBalloonTip on the UI thread); rebuilds Session on config save |
 | `SetupForm` | `Ui/SetupForm.cs` | dark settings page: this machine (name/id/port/key/clipboard) + diagnostics; neighbor placement lives on the matrix hub; validates via `AppConfig.Validate()` |
 | `PairHostForm` | `Ui/PairHostForm.cs` | v2: opens the time-boxed pairing window (optional key rotation first), live joiner list |
 | `PairJoinForm` | `Ui/PairJoinForm.cs` | v2: scan for pairing windows on the LAN, join one (installs key + neighbor slot) |
 | `MatrixPanel` | `Ui/MatrixPanel.cs` | 5×3 grid hub: this PC's real monitor layout in the center cell; neighbor chips draggable to any cell (drop-on-occupied swaps); double-click = jump focus / pair there |
 | `Theme` | `Ui/Theme.cs` | shared dark palette + control factories (flat buttons, dark text boxes, cards) |
-| `ScreenViewForm` | `Ui/ScreenViewForm.cs` | virtual-screens viewer: machine + monitor pickers, Fit/Actual render, fps status, **Control toggle** (input passthrough: mouse/keyboard on the picture go to the peer), **file drop** (drag files onto the picture → ship to peer) |
+| `ScreenViewForm` | `Ui/ScreenViewForm.cs` | virtual-screens viewer: machine + monitor pickers, Fit/Actual render, fps status, **Control toggle** (input passthrough: mouse/keyboard on the picture go to the peer), **file drop** (drag files onto the picture → ship to peer), local cursor hidden over the picture while Control is ON |
 | `ScreenServer` | `Net/ScreenServer.cs` | sideband listener (grid port + 102): encrypted-hello auth gate, per-viewer GDI capture → JPEG → AES-GCM frames, input passthrough injection (OBMK-stamped → no handoff/re-forward; release-all on disconnect), **file-drop receiver** (reassemble chunks → size+SHA-256 check → sanitized write to Downloads\OpenBorders → ack) |
 | `ScreenClient` | `Net/ScreenClient.cs` | viewer transport: handshake, view + input commands, `SendFile` (Begin/chunks/End + ack wait), frame + file-ack receive loop |
 | `AppConfig` | `Core/AppConfig.cs` | JSON config at `%APPDATA%\OpenBorders\config.json`; key generator; validation; `.bak` kept on every save; `SavePathOverride` (self-test only — never write test configs to the real path) |
@@ -69,7 +69,7 @@ class header.
 | `CryptoSession` | `Protocol/CryptoSession.cs` | PBKDF2 key, AES-256-GCM per-packet nonce (prefix‖counter), header-as-AAD |
 | `Packet` | `Protocol/Packet.cs` | 24 B header (de)serialization, per-type payload fields, MouseEvents flags; v2 types 17–19 |
 | `MonitorTopology` | `Input/MonitorTopology.cs` | v2: enumerate local monitors (DPI-unvirtualized), wire encode/decode, per-monitor normalize/denormalize, landing-monitor picker |
-| `ClipboardSync` | `Core/ClipboardSync.cs` | announce→request→chunk→end; SHA-256 echo guards; STA poll thread |
+| `ClipboardSync` | `Core/ClipboardSync.cs` | announce→request→chunk→end; SHA-256 echo guards; STA thread with interruptible wait — event-driven via a hidden `WM_CLIPBOARDUPDATE` listener window (best-effort; falls back to the 350 ms poll, which stays as a safety net) |
 | `InputHooks` | `Input/InputHooks.cs` | LL mouse+keyboard hooks; focus-mode gating; edge detection; hotkey table |
 | `Injector` | `Input/Injector.cs` | byte-built SendInput buffers (x64 layout!); "OBMK" echo marker |
 | `Native` | `Input/Native.cs` | P/Invoke surface + struct layouts |

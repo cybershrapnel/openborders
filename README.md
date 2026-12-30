@@ -192,7 +192,7 @@ openborders/
 | Live screen view of a paired PC | ✗ | ✓ **virtual screens** (encrypted sideband, ~20 fps, view + click-to-control + file drop) |
 | All-PC mode (Ctrl×4) | ✓ | ✓ |
 | Hotkeys Ctrl+Alt+F1..F4 / S / Q, Win+L take-back | partial | ✓ |
-| Clipboard sync (text + image) | ✓ + drag-drop relay | ✓ text + image; **file relay** = drag files onto a viewed screen (SHA-256 verified → Downloads\OpenBorders) |
+| Clipboard sync (text + image) | ✓ + drag-drop relay | ✓ text + image, **event-driven** (~40 ms); **file relay** = drag files onto a viewed screen (SHA-256 verified → Downloads\OpenBorders) |
 | Ctrl+Alt+Del / SAS routing | ✓ (via service) | ✗ (needs a service; see MODDING.md) |
 | Config storage | registry | JSON file (backupable/diffable, `.bak` on every save) |
 | Wire protocol | 32/64B fixed records | 24B header + GCM, versioned (v2: topology/rotation/pairing) |
@@ -204,9 +204,10 @@ just makes distributing it painless).
 
 ## Known limitations (v1)
 
-- **Clipboard sync is poll-based** (~350 ms latency, dedicated STA thread).
-  Event-driven detection via a listener window is the documented upgrade path
-  (see the header comment in `Core/ClipboardSync.cs`).
+- **Clipboard sync** is event-driven: a hidden listener window catches
+  `WM_CLIPBOARDUPDATE` and the sync runs in milliseconds (~40 ms measured);
+  the old ~350 ms poll stays as a safety net (best-effort — if the listener
+  window can't be created, polling carries on alone).
 - **One cursor at a time per machine** (plus ALL-mode broadcasting). MWB's
   "stacked control" of multiple simultaneous drivers is not implemented.
 - **No UAC/elevation awareness**: input forwarded to an elevated window on the

@@ -64,6 +64,10 @@ public sealed class Session : IInputSink
     private readonly Dictionary<uint, List<MonitorRect>> _peerTopology = new(); // peer id -> their published layout
     private ScreenServer? _screenServer; // virtual-screens sideband (grid port + 102)
 
+    /// <summary>The sideband server — null until Start(). TrayApp hooks its
+    /// StatusMessage for file-drop tray balloons.</summary>
+    public ScreenServer? ScreenServer => _screenServer;
+
     // ---- movement tracking ----
     private int _lastForwardX = -1, _lastForwardY = -1;   // driven-mode delta base
     private int _lastLocalX = -1, _lastLocalY = -1;       // free-mode move tracking

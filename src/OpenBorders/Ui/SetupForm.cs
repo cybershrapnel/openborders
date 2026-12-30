@@ -234,7 +234,7 @@ public sealed class SetupForm : Form
             MachineId = (uint)_numId.Value,
             MachineName = _txtName.Text.Trim(),
             Port = (int)_numPort.Value,
-            Key = "***",
+            Key = _txtKey.Text.Trim(),
             ShareClipboard = _chkClipboard.Checked,
             FirstRun = false,
         };

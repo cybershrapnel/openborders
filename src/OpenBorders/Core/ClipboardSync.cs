@@ -19,21 +19,21 @@ namespace OpenBorders.Core;
 /// thing to add if file drag-drop across machines is wanted).
 ///
 /// THREADING + CHANGE DETECTION: all clipboard COM lives on one dedicated STA
-/// thread created by Start(). That thread polls the local clipboard every
-/// ~350 ms (cheap format checks + read + SHA-256 compare) and processes
-/// queued actions (remote applies, self-test pushes) between polls.
+/// thread created by Start(). It processes queued actions (remote applies,
+/// self-test pushes) and reads the local clipboard (cheap format checks +
+/// read + SHA-256 compare).
 ///
-/// Why polling instead of an AddClipboardFormatListener message-only window
-/// (what MWB uses): the window approach needs a registered window class and
-/// a hand-rolled message pump on the worker thread, and it failed to create
-/// its window in testing (RegisterClassEx/CreateWindowEx error 87 in the
-/// headless self-test context) for reasons not worth chasing — polling has
-/// zero Win32 surface, behaves identically under Application.Run and
-/// headless, and 350 ms latency is imperceptible for last-writer-wins text
-/// sync. Upgrade path if event-driven detection is ever wanted: create the
-/// listener window ON THE UI THREAD (where Application.Run pumps its
-/// messages) and forward WM_CLIPBOARDUPDATE into TryReadLocalClipboard —
-/// everything else in this class stays the same.
+/// Change detection is event-driven when Windows allows it: Start() creates a
+/// hidden listener window (ClipListenerForm) on the CALLING thread — the UI
+/// thread in the real app, where Application.Run pumps messages — registers
+/// it with AddClipboardFormatListener, and forwards WM_CLIPBOARDUPDATE into
+/// the STA thread, so a copy elsewhere on this PC syncs in milliseconds
+/// instead of waiting for the poll. It is best-effort by design: an earlier
+/// attempt at a raw RegisterClassEx message-only window died with error 87
+/// in the headless self-test; a WinForms Form handle created best-effort on
+/// the caller's thread costs nothing when it can't work, and the ~350 ms
+/// poll remains as the safety-net detector (hash guards make the two
+/// detectors idempotent — at most one announce wins).
 /// </summary>
 public sealed class ClipboardSync : IDisposable
 {
@@ -50,11 +50,29 @@ public sealed class ClipboardSync : IDisposable
     private Thread? _staThread;
     private volatile bool _running;
     private readonly System.Collections.Concurrent.ConcurrentQueue<Action> _staActions = new();
+    // Wakes the STA loop immediately when an action is queued (the clipboard
+    // listener posts from the UI thread; without this, a posted action could
+    // sit behind the 350 ms sleep and the event-driven path would be pointless).
+    private readonly ManualResetEventSlim _staSignal = new(false);
 
     /// <summary>When false, the poll loop skips clipboard reads (self-test
     /// uses this so synthetic pushes aren't clobbered by real-clipboard
     /// reads). Queued actions are still processed.</summary>
     public bool PollingEnabled { get; set; } = true;
+
+    // Event-driven change detection: a hidden listener window on the calling
+    // thread (the UI thread in the real app) gets WM_CLIPBOARDUPDATE the
+    // instant the clipboard changes; we forward it to the STA thread.
+    // Best-effort — if it can't be created, the poll loop remains the
+    // detector (hash guards make both idempotent).
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    private static extern bool AddClipboardFormatListener(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+    private System.Windows.Forms.Form? _clipListener;
+
+    /// <summary>True when the WM_CLIPBOARDUPDATE listener is live.</summary>
+    public bool ListenerActive => _clipListener != null;
 
     // local clipboard state (guarded by _contentLock; written on the STA thread)
     private uint _localFormat;            // 0 = none, ClipboardFormats.Text/Image
@@ -95,6 +113,7 @@ public sealed class ClipboardSync : IDisposable
         _staThread = new Thread(StaMain) { IsBackground = true, Name = "OpenBorders-Clipboard" };
         _staThread.SetApartmentState(ApartmentState.STA);
         _staThread.Start();
+        TryStartClipboardListener();
         Session.Log("clipboard sync started (STA poll thread)");
     }
 
@@ -102,15 +121,26 @@ public sealed class ClipboardSync : IDisposable
     {
         if (!_running) return;
         _running = false;
+        _staSignal.Set(); // unblock the wait so Join returns immediately
         try { _staThread?.Join(2000); } catch { }
         _staThread = null;
+        try { _staSignal.Dispose(); } catch { }
+        if (_clipListener != null)
+        {
+            System.Windows.Forms.Form f = _clipListener;
+            _clipListener = null;
+            try { if (f.IsHandleCreated) RemoveClipboardFormatListener(f.Handle); } catch { }
+            try { f.Dispose(); } catch { /* cross-thread teardown — process is going down anyway */ }
+        }
         Session.Log("clipboard sync stopped");
     }
 
     public void Dispose() => Stop();
 
     /// <summary>The STA worker: seeds local state, then loops — draining
-    /// queued actions and polling the clipboard until stopped.</summary>
+    /// queued actions and polling the clipboard until stopped. The sleep is
+    /// interruptible: PostToSta (listener wakes, self-test pushes, remote
+    /// applies) signals _staSignal so actions run in milliseconds.</summary>
     private void StaMain()
     {
         // Seed from whatever is currently on the clipboard so a fresh machine
@@ -119,7 +149,10 @@ public sealed class ClipboardSync : IDisposable
 
         while (_running)
         {
-            // 1. Run queued actions (remote applies, self-test pushes).
+            // 1. Run queued actions (remote applies, self-test pushes,
+            //    clipboard-listener wakes). Reset BEFORE draining so a post
+            //    that lands mid-iteration re-arms the wait — no lost wakeups.
+            _staSignal.Reset();
             while (_staActions.TryDequeue(out Action? act))
             {
                 try { act(); }
@@ -130,11 +163,45 @@ public sealed class ClipboardSync : IDisposable
             if (PollingEnabled)
                 TryReadLocalClipboard(announce: true);
 
-            Thread.Sleep(PollIntervalMs);
+            // 3. Sleep — but wake instantly when something is queued.
+            _staSignal.Wait(PollIntervalMs);
         }
     }
 
-    private void PostToSta(Action act) => _staActions.Enqueue(act);
+    /// <summary>Best-effort: register a hidden window for WM_CLIPBOARDUPDATE
+    /// on the calling thread. Needs a thread with a message pump (the UI
+    /// thread in the real app); anywhere else it either fails or simply never
+    /// fires — the poll loop covers both cases.</summary>
+    private void TryStartClipboardListener()
+    {
+        if (!PollingEnabled) return; // self-test: real-clipboard reads would clobber synthetic pushes
+        try
+        {
+            ClipListenerForm f = new();
+            f.ClipUpdate += () => { if (PollingEnabled) PostToSta(() => TryReadLocalClipboard(announce: true)); };
+            _ = f.Handle; // force handle creation without showing the form
+            if (AddClipboardFormatListener(f.Handle))
+            {
+                _clipListener = f;
+                Session.Log("clipboard listener active (WM_CLIPBOARDUPDATE)");
+            }
+            else
+            {
+                f.Dispose();
+                Session.Log("clipboard listener refused by Windows — polling only");
+            }
+        }
+        catch (Exception ex)
+        {
+            Session.Log("clipboard listener unavailable (" + ex.Message + ") — polling only");
+        }
+    }
+
+    private void PostToSta(Action act)
+    {
+        _staActions.Enqueue(act);
+        _staSignal.Set(); // wake the STA loop now — don't wait for the poll tick
+    }
 
     // ------------------------------------------------------------------
     // Local clipboard changes (STA thread only)
@@ -402,5 +469,29 @@ public sealed class ClipboardSync : IDisposable
             }
             Announce(ClipboardFormats.Text, (ulong)bytes.Length, hash);
         });
+    }
+}
+
+/// <summary>Hidden listener window: receives WM_CLIPBOARDUPDATE when the
+/// clipboard changes anywhere in the session. Never shown, never in the
+/// taskbar; its only job is to wake the ClipboardSync STA thread early
+/// instead of waiting for the next poll.</summary>
+sealed class ClipListenerForm : System.Windows.Forms.Form
+{
+    public event Action? ClipUpdate;
+
+    public ClipListenerForm()
+    {
+        FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+        Bounds = new System.Drawing.Rectangle(-32000, -32000, 1, 1); // off-screen even if ever shown
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_CLIPBOARDUPDATE = 0x0324;
+        if (m.Msg == WM_CLIPBOARDUPDATE) ClipUpdate?.Invoke();
+        base.WndProc(ref m);
     }
 }
