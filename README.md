@@ -31,10 +31,14 @@ install needed).
 
 ## Run it
 
-A self-contained single-file exe is built and ready — no .NET install needed:
+A self-contained single-file exe is built and ready — no .NET install needed.
+Grab `OpenBorders.exe` from the
+[Releases](https://github.com/cybershrapnel/openborders/releases) page (or
+build it yourself, below) and run it:
 
 ```
-C:\Users\shrap\openborders\OpenBorders.exe
+OpenBorders.exe          # the app
+OpenBorders.Svc.exe      # optional: remote Ctrl+Alt+Del / UAC helper (keep it next to OpenBorders.exe)
 ```
 
 First launch opens the **setup wizard**:
@@ -179,12 +183,11 @@ apps can run side by side during the transition.
 
 ## Build from source
 
-SDK: .NET 10.0.405 at `C:\Users\shrap\mqtools\dotnet` (**not** on the global
-PATH — prefix your shell):
+SDK: the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on
+your PATH (developed against 10.0.405). From the repo root:
 
 ```bash
-export PATH="/c/Users/shrap/mqtools/dotnet:$PATH"
-cd C:/Users/shrap/openborders/src/OpenBorders
+cd src/OpenBorders
 
 dotnet build                              # debug build
 dotnet run -- --selftest                  # full end-to-end self-test (moves the real cursor ~15s)
@@ -193,9 +196,9 @@ dotnet publish -c Release -r win-x64 --self-contained true \
 # -> bin/Release/net10.0-windows/win-x64/publish/OpenBorders.exe (~52 MB)
 ```
 
-The standalone exe needs no `DOTNET_ROOT`; a plain `dotnet build` output
-(`bin/Debug/.../OpenBorders.exe`) DOES need `DOTNET_ROOT=C:\Users\shrap\mqtools\dotnet`
-because the SDK lives outside `C:\Program Files\dotnet`.
+The standalone published exe needs nothing extra; a plain `dotnet build` output
+(`bin/Debug/.../OpenBorders.exe`) may need `DOTNET_ROOT` set to your SDK dir if
+your SDK lives outside the default `C:\Program Files\dotnet`.
 
 ## The self-test is the safety net
 

@@ -8,21 +8,20 @@ guard, sync-context dependency).
 ## 0. The build loop
 
 ```bash
-export PATH="/c/Users/shrap/mqtools/dotnet:$PATH"
-cd C:/Users/shrap/openborders/src/OpenBorders
+cd <repo>/src/OpenBorders        # needs the .NET 10 SDK on PATH
 dotnet build && dotnet run --no-build -- --selftest   # must end: ALL STEPS PASSED
 ```
 
 To ship: `dotnet publish -c Release -r win-x64 --self-contained true
 -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true`, then copy
 `bin/Release/net10.0-windows/win-x64/publish/OpenBorders.exe` over
-`C:\Users\shrap\openborders\OpenBorders.exe`.
+`<repo>\OpenBorders.exe`.
 
 GUI smoke test (tray app boots, no crash, no log spam):
 
 ```bash
 cd bin/Debug/net10.0-windows
-DOTNET_ROOT="C:/Users/shrap/mqtools/dotnet" timeout 6 ./OpenBorders.exe  # exit 124 = ran fine
+timeout 6 ./OpenBorders.exe  # exit 124 = ran fine (prefix DOTNET_ROOT=<sdk dir> if your SDK lives outside C:\Program Files\dotnet)
 tail "$APPDATA/OpenBorders/openborders.log"
 # clean up strays if needed:  cmd /c "taskkill /F /IM OpenBorders.exe"
 ```
@@ -154,21 +153,21 @@ loopback, hooks OFF, manual message pump). Pattern for a new step:
   feature is mostly reusing `ClipboardSync`'s transfer machinery with a
   different packet family.
 
-## 5. Environment gotchas (this box)
+## 5. Environment gotchas
 
-- **dotnet is not on PATH**: `export PATH="/c/Users/shrap/mqtools/dotnet:$PATH"`
-  per shell. Plain `dotnet build` exes need `DOTNET_ROOT` set; the published
-  self-contained exe needs nothing.
-- **ilspycmd** exists only as `C:/Users/shrap/.dotnet/tools/ilspycmd.cmd`
-  (no `.exe`).
-- **The real MWB is running** (ports 15100/15101, peers on 192.168.1.x /
-  192.168.7.x). Don't kill it; OpenBorders coexists on 15200. But don't run
-  two *input-grabbing* grids at once — hooks chain, handoffs fight.
-- **Toolchain file-masking quirk**: the write pipeline on this box has, at
-  least once, replaced a numeric constant after `WM_QUIT =` with `***`
-  (secret-scanner false positive), and tool *displays* can render file bytes
-  inconsistently. If a syntax error appears in code you just wrote and the
-  bytes look wrong, verify with Python byte counts
+- **dotnet not on PATH** (custom SDK installs): add your SDK dir to PATH per
+  shell. Plain `dotnet build` exes may need `DOTNET_ROOT` set to the SDK dir;
+  the published self-contained exe needs nothing.
+- **ilspycmd** (via `dotnet tool install -g ilspycmd`) lives in
+  `%USERPROFILE%\.dotnet\tools\` as a `.cmd` shim (no `.exe`).
+- **If the real MWB is installed**: it runs on ports 15100/15101 — don't kill
+  it; OpenBorders coexists on 15200. But don't run two *input-grabbing* grids
+  at once — hooks chain, handoffs fight.
+- **Toolchain file-masking quirk**: the file-write pipeline used during
+  development has, at least once, replaced a numeric constant after
+  `WM_QUIT =` with `***` (secret-scanner false positive), and tool *displays*
+  can render file bytes inconsistently. If a syntax error appears in code you
+  just wrote and the bytes look wrong, verify with Python byte counts
   (`open(p,'rb').read().count(b'...')`) and fix via Python byte surgery.
   (Hit while writing ClipboardSync.cs; decimal `18` also got masked once —
   build-from-char-codes worked.)

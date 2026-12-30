@@ -9,8 +9,8 @@ used, and how those findings shaped OpenBorders. The full decompiled C#
 | Tool | What | Where |
 |---|---|---|
 | **REA** (Reverse Engineer Anything) | agent-facing RE toolkit (CLI + MCP), v7.2.0 | npm global (`rea`); MCP registration in the 2070-rtx Hermes profile config (`mcp_servers.rea`) — loads on next Hermes restart; skill at `...\skills\reverse-engineer-anything\` |
-| **ILSpy / ilspycmd** | .NET decompiler → readable C# | `C:/Users/shrap/.dotnet/tools/ilspycmd.cmd` (note: only a `.cmd` shim exists, no `.exe`) |
-| **.NET SDK 10.0.405** | build tooling for our reimplementation | `C:/Users/shrap/mqtools/dotnet` (not on PATH) |
+| **ILSpy / ilspycmd** | .NET decompiler → readable C# | `%USERPROFILE%\.dotnet\tools\ilspycmd.cmd` (note: only a `.cmd` shim exists, no `.exe`) |
+| **.NET SDK 10.0.405** | build tooling for our reimplementation | dev machine had it installed outside the default location (not on PATH) |
 
 MWB is **managed code**: all three executables are .NET Framework 4.5
 (`BSJB` header + mscoree). That made ILSpy decompilation the right tool — we

@@ -116,6 +116,6 @@ the full path even on idle machines.
 ## 4. Source material
 
 - `VBCABLE_Driver_Pack46.zip` (official, download.vb-audio.com) — INF +
-  .sys strings analyzed 2026-12-29 (artifacts under `C:\tmp\vbcable-re\`).
+  .sys strings analyzed 2026-12-29 (artifacts extracted to a temp working dir).
 - *VBAN Protocol Specifications*, revision 15 (DEC 2026), vb-audio.com —
   official PDF.
