@@ -422,6 +422,9 @@ public sealed class AgentServer : IDisposable
             case "clipboard_set":
                 return ClipboardSet(args, ref error);
 
+            case "batch":
+                return Batch(args, ref error);
+
             default:
                 error = "unknown method: " + method;
                 return null;
@@ -928,6 +931,63 @@ public sealed class AgentServer : IDisposable
             error = "clipboard set failed (clipboard may be locked by another app): " + ex.Message;
             return new { };
         }
+    }
+
+    /// <summary>
+    /// Freefall act_batch parity: run up to 8 method calls in one
+    /// round-trip. The dry-run gate applies PER STEP (a dry batch is fully
+    /// planned and returned, nothing injected - freefall semantics). A
+    /// failed step stops the batch early; per-step results always come
+    /// back, so the orchestrator sees exactly how far it got.
+    /// </summary>
+    private object Batch(JsonNode? args, ref string? error)
+    {
+        if (args?["steps"] is not JsonArray steps) { error = "steps array is required"; return new { }; }
+        if (steps.Count == 0) { error = "steps must not be empty"; return new { }; }
+        if (steps.Count > 8) { error = "max 8 steps per batch (freefall act_batch parity)"; return new { }; }
+
+        string? rationale = GetStr(args, "rationale");
+        var results = new List<object>();
+        string? stopNote = null;
+        for (int i = 0; i < steps.Count; i++)
+        {
+            if (steps[i] is not JsonObject step)
+            {
+                results.Add(new { index = i, method = "", ok = false, error = "step must be an object" });
+                stopNote = $"step {i}: object required";
+                break;
+            }
+            string m = step["method"]?.GetValue<string>() ?? "";
+            if (m == "batch")
+            {
+                results.Add(new { index = i, method = m, ok = false, error = "batch cannot contain batch" });
+                stopNote = $"step {i}: nested batch refused";
+                break;
+            }
+            JsonNode? a = step["args"];
+            if (_cfg.AgentDryRun && IsInputMethod(m))
+            {
+                results.Add(new { index = i, method = m, ok = true, dry_run = true, note = DryRunNote });
+                continue;
+            }
+            object? r = Dispatch(m, a, out string? stepErr);
+            if (stepErr != null)
+            {
+                results.Add(new { index = i, method = m, ok = false, error = stepErr });
+                stopNote = $"step {i} ({m}) failed: {stepErr}";
+                break;
+            }
+            results.Add(new { index = i, method = m, ok = true, result = r });
+        }
+        return new
+        {
+            count = results.Count,
+            requested = steps.Count,
+            stopped_early = stopNote != null,
+            stop_note = stopNote,
+            rationale,
+            steps = results,
+        };
     }
 
     // ------------------------------------------------------------------

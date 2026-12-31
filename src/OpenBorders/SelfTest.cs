@@ -1614,6 +1614,92 @@ public static class SelfTest
                 foreach (string s in step23) Console.WriteLine("      - " + s);
                 failures.AddRange(step23.Select(s => "step23: " + s));
             }
+            // ---- step24: batch calls (freefall act_batch parity) — a
+            // dry-run batch is fully planned with nothing injected; a live
+            // batch executes in order and stops early on the first failed
+            // step; caps + nesting refused; audit hygiene holds.
+            {
+                List<string> step24 = new();
+                string testToken = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                string auditPath = System.IO.Path.Combine(
+                    System.IO.Path.GetTempPath(), "ob-agent-audit24-" + Guid.NewGuid().ToString("N") + ".log");
+                AppConfig agentCfg = new()
+                {
+                    MachineId = 24,
+                    MachineName = "SELFTEST-AGENT24",
+                    Port = 15497,
+                    Key = Guid.NewGuid().ToString("N"),
+                    AgentModeEnabled = true,
+                    AgentPort = 0,
+                    AgentToken = testToken,
+                    AgentDryRun = true,
+                };
+                AgentServer? agent = null;
+                try
+                {
+                    agent = new AgentServer(agentCfg) { AuditPathOverride = auditPath };
+                    agent.Start();
+                    int port = agent.ListenPort;
+                    if (port <= 0) step24.Add("server did not pick a listen port");
+                    else
+                    {
+                        // 1. dry batch: the click step is gated, the wait step runs.
+                        (_, string r1) = AgentAuthedCall(port, testToken,
+                            "{\"id\":1,\"method\":\"batch\",\"args\":{\"rationale\":\"probe\",\"steps\":[{\"method\":\"click\",\"args\":{\"x\":5,\"y\":5}},{\"method\":\"wait\",\"args\":{\"ms\":25}}]}}");
+                        if (!r1.Contains("\"dry_run\":true"))
+                            step24.Add("dry batch did not gate click: " + r1.Substring(0, Math.Min(200, r1.Length)));
+                        if (!r1.Contains("\"slept_ms\":25"))
+                            step24.Add("dry batch did not execute the wait step: " + r1.Substring(0, Math.Min(200, r1.Length)));
+                        if (!r1.Contains("\"stopped_early\":false"))
+                            step24.Add("dry batch stopped early: " + r1.Substring(0, Math.Min(200, r1.Length)));
+
+                        // 2. flip to live: move + wait execute, no dry flags.
+                        agentCfg.AgentDryRun = false;
+                        (_, string r2) = AgentAuthedCall(port, testToken,
+                            "{\"id\":2,\"method\":\"batch\",\"args\":{\"steps\":[{\"method\":\"move\",\"args\":{\"x\":12,\"y\":12}},{\"method\":\"wait\",\"args\":{\"ms\":10}}]}}");
+                        if (!r2.Contains("\"moved_to\"") || r2.Contains("dry_run"))
+                            step24.Add("live batch wrong: " + r2.Substring(0, Math.Min(200, r2.Length)));
+
+                        // 3. more than 8 steps refused.
+                        string nine = string.Join(",", Enumerable.Range(0, 9).Select(_ => "{\"method\":\"wait\",\"args\":{\"ms\":0}}"));
+                        (_, string r3) = AgentAuthedCall(port, testToken,
+                            "{\"id\":3,\"method\":\"batch\",\"args\":{\"steps\":[" + nine + "]}}");
+                        if (!r3.Contains("max 8"))
+                            step24.Add("9-step batch not refused: " + r3.Substring(0, Math.Min(160, r3.Length)));
+
+                        // 4. nested batch refused.
+                        (_, string r4) = AgentAuthedCall(port, testToken,
+                            "{\"id\":4,\"method\":\"batch\",\"args\":{\"steps\":[{\"method\":\"batch\",\"args\":{\"steps\":[]}}]}}");
+                        if (!r4.Contains("nested batch") && !r4.Contains("cannot contain"))
+                            step24.Add("nested batch not refused: " + r4.Substring(0, Math.Min(160, r4.Length)));
+
+                        // 5. a failed step stops the batch early (unknown method).
+                        (_, string r5) = AgentAuthedCall(port, testToken,
+                            "{\"id\":5,\"method\":\"batch\",\"args\":{\"steps\":[{\"method\":\"wait\",\"args\":{\"ms\":0}},{\"method\":\"no_such_method\",\"args\":{}},{\"method\":\"wait\",\"args\":{\"ms\":0}}]}}");
+                        if (!r5.Contains("\"stopped_early\":true"))
+                            step24.Add("failed step did not stop the batch: " + r5.Substring(0, Math.Min(200, r5.Length)));
+
+                        // 6. audit hygiene: the batch entry is there, the token is not.
+                        if (!System.IO.File.Exists(auditPath)) step24.Add("audit log was not created");
+                        else
+                        {
+                            string audit = System.IO.File.ReadAllText(auditPath);
+                            if (!audit.Contains("batch")) step24.Add("audit log missing batch entry");
+                            if (audit.Contains(testToken)) step24.Add("audit log LEAKED the raw agent token");
+                        }
+                    }
+                }
+                catch (Exception ex) { step24.Add("exception: " + ex.Message); }
+                finally
+                {
+                    agent?.Dispose();
+                    try { if (System.IO.File.Exists(auditPath)) System.IO.File.Delete(auditPath); } catch { }
+                }
+                Console.WriteLine((step24.Count == 0 ? "PASS" : "FAIL")
+                    + "  step24: batch calls (freefall act_batch parity — dry-run planning, ordered live execution, early stop, caps)");
+                foreach (string s in step24) Console.WriteLine("      - " + s);
+                failures.AddRange(step24.Select(s => "step24: " + s));
+            }
         }
         catch (Exception ex)
         {

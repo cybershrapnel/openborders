@@ -76,6 +76,7 @@ start the endpoint at all (fail closed).
 | `drag` | x1, y1, x2, y2, steps?=20, monitor?, button? | from, to, steps, button — move, press, interpolate, release |
 | `clipboard_get` | — | text (capped 1 MB), chars, truncated |
 | `clipboard_set` | text (max 1 MB) | set, chars |
+| `batch` | steps:[{method, args}, …] (1–8), rationale? | count, requested, stopped_early, stop_note?, rationale?, steps:[{index, method, ok, dry_run?, result? or error?}] — freefall `act_batch` parity; the dry-run gate applies per step |
 
 Input coordinates: with `monitor` set, x/y are local to that monitor;
 without it, absolute virtual-desktop pixels. Injection uses the same
@@ -133,6 +134,8 @@ pipeline). The method name may be positional (first bare argument).
   `wait`, live `move`/`drag`/mouse holds (the config's dry-run flag is
   flipped mid-test), clipboard round-trip, region capture — and
   re-asserts the raw token never reaches the audit log.
+  **step24** covers `batch` (dry planning, live ordered execution, early
+  stop, caps, nesting refusal).
 
 ## Design references
 
@@ -166,7 +169,7 @@ open implementations were studied before building:
 | Routines (macro replay) | Not yet |
 | Confirm-before-risky / SafetyEvent | Audit log + token discipline + the human-gated Setup toggle |
 | Activity log | `agent-audit.log` (equivalent, masked args) |
-| `act_batch` / `finish` planner tools | Orchestrator-side concern (the AI agent batches its own calls) |
+| `act_batch` / `finish` planner tools | **`batch` method shipped** (≤8 steps, per-step results, dry-run aware, early stop); `finish` stays orchestrator-side |
 
 Threat-model difference: freefall keeps the brain loopback (the client trusts
 only its own child process, plus identity proofs); agent mode is built for a
@@ -180,10 +183,12 @@ orchestrator side, and drive them with obctl (or any JSON-lines client):
 capture to see, click/type/key to act, shell for anything else. Every box
 keeps its own audit log — the paper trail of what the agent did, when.
 
-Shipped from the freefall study (v2.2.0-agent2): **dry-run default mode**
+Shipped from the freefall study (v2.2.0-agent2 + agent3): **dry-run default mode**
 (gated + `[dry]`-audited), `list_windows` (their `ax.query` at Win32
 depth), **drag + mouse_down/mouse_up holds** (their executor vocabulary),
-`wait`, **clipboard get/set** (their `copy`), and **region capture**.
+`wait`, **clipboard get/set** (their `copy`), **region capture**, and
+**`batch` calls** (their `act_batch`: ≤8 steps, per-step results,
+dry-run aware, early stop on first failure).
 
 Planned (not yet built): UI-Automation **element-level query/hit** (their
 `ax.query` / `ax.hit` depth — control trees, not just windows), routines
