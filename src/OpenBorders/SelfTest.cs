@@ -2358,18 +2358,23 @@ public static class SelfTest
                     badVer[0] ^= 0xFF;
                     if (SwarmRosterCodec.Parse(badVer) != null) step29.Add("roster version not enforced");
 
-                    // PeerViews: cells become RELATIVE to my canonical cell (machine 3 sits at (0,-1)).
+                    // PeerViews (v2.6.7): cells stay ABSOLUTE (canonical) — every
+                    // machine's UI shows the SAME grid, master centered (machine 3
+                    // sits at (0,-1) and still sees master at (0,0), corner at (1,-1)).
                     List<NeighborConfig>? views = SwarmRosterCodec.PeerViews(3, members);
                     if (views == null || views.Count != 3) step29.Add("PeerViews count wrong");
                     else
                     {
                         NeighborConfig v1 = views.First(v => v.MachineId == 1);
                         NeighborConfig v4 = views.First(v => v.MachineId == 4);
-                        if (v1.GridX != 0 || v1.GridY != 1) step29.Add("PeerViews rel cell wrong (master)");
-                        if (v4.GridX != 1 || v4.GridY != 0) step29.Add("PeerViews rel cell wrong (corner)");
+                        if (v1.GridX != 0 || v1.GridY != 0) step29.Add("PeerViews abs cell wrong (master)");
+                        if (v4.GridX != 1 || v4.GridY != -1) step29.Add("PeerViews abs cell wrong (corner)");
                         if (!views.All(v => v.IsConfigured && v.Port == 15200)) step29.Add("PeerViews fields wrong");
                     }
                     if (SwarmRosterCodec.PeerViews(99, members) != null) step29.Add("PeerViews must be null when I'm absent");
+                    var sc3 = SwarmRosterCodec.SelfCell(3, members);
+                    if (sc3 == null || sc3.Value.X != 0 || sc3.Value.Y != -1) step29.Add("SelfCell wrong");
+                    if (SwarmRosterCodec.SelfCell(99, members) != null) step29.Add("SelfCell must be null when I'm absent");
 
                     // Unchanged diff guard (convergence): same -> true; cell/endpoint/membership change -> false.
                     // NOTE: deep copies - List<T>(other) is SHALLOW and mutating a copy's

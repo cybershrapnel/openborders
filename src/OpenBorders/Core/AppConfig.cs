@@ -172,6 +172,15 @@ public sealed class AppConfig
     /// Toggled from the tray menu or remotely via agent method
     /// set_input_control. Persisted so a restart doesn't silently re-enable.</summary>
     public bool InputControlEnabled { get; set; } = true;
+
+    /// <summary>v2.6.7 absolute layout: THIS machine's canonical cell from the
+    /// swarm roster (master = (0,0) = the lattice center on EVERY screen).
+    /// Neighbors store ABSOLUTE cells; the UI draws this machine's topology at
+    /// (SelfGridX, SelfGridY); handoff geometry resolves directions relative
+    /// to it. Default (0,0) = legacy relative layout, so unsynced/dev machines
+    /// keep their old self-centered behavior unchanged.</summary>
+    public int SelfGridX { get; set; } = 0;
+    public int SelfGridY { get; set; } = 0;
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 

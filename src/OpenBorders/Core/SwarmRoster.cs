@@ -29,10 +29,12 @@ public sealed class SwarmMember
 /// The master broadcasts the canonical roster (its own cell = origin, neighbors
 /// keep their configured cells) on every link-up, throttled to 1/s — that one
 /// trigger covers pairing grants, key rotation, and layout drags (all of them
-/// end in link-ups). A peer adopts the roster as RELATIVE neighbor cells
-/// (canonical[other] - canonical[me]), persists them, and reloads the mesh so
-/// links dial every swarm member — the whole grid then sees one unified layout
-/// and edge handoffs work machine-to-machine, not just through the master.
+/// end in link-ups). A peer adopts the roster with ABSOLUTE neighbor cells
+/// (canonical, master at (0,0) — v2.6.7: the SAME layout on every screen,
+/// nobody re-centers), stores its own canonical cell (SelfGridX/Y), persists
+/// them, and reloads the mesh so links dial every swarm member — the whole
+/// grid then sees one unified layout and edge handoffs work machine-to-
+/// machine, not just through the master.
 /// The Unchanged() diff makes adoption idempotent: master rebroadcasts on
 /// link-up, peer diffs, nothing changed, no reload — no feedback loop.
 /// Old builds parse the unknown packet type as empty and ignore it.
@@ -116,9 +118,11 @@ public static class SwarmRosterCodec
         catch { return null; }
     }
 
-    /// <summary>Translate a canonical roster into THIS machine's neighbor view:
-    /// every other member's cell relative to my canonical cell. Null when the
-    /// roster does not include me (malformed / a different swarm generation).</summary>
+    /// <summary>Translate a canonical roster into THIS machine's neighbor view.
+    /// v2.6.7: cells stay ABSOLUTE (canonical, master-relative) — every
+    /// machine's UI shows the SAME grid (master centered) instead of each
+    /// machine re-centering itself. Null when the roster does not include me
+    /// (malformed / a different swarm generation).</summary>
     public static List<NeighborConfig>? PeerViews(uint myId, List<SwarmMember> members)
     {
         SwarmMember? me = null;
@@ -134,11 +138,21 @@ public static class SwarmRosterCodec
                 Name = m.Name ?? "",
                 Host = m.Ip ?? "",
                 Port = (uint)(m.Port > 0 ? m.Port : AppConfig.DefaultPort),
-                GridX = m.GridX - me.GridX,
-                GridY = m.GridY - me.GridY,
+                GridX = m.GridX, // v2.6.7: absolute canonical cell — identical layout on every screen
+                GridY = m.GridY,
             });
         }
         return views;
+    }
+
+    /// <summary>v2.6.7: my OWN canonical cell from the roster — the UI draws
+    /// this machine's topology here (not at the lattice center) and the
+    /// handoff geometry resolves directions relative to it. Null when I'm
+    /// absent from the roster.</summary>
+    public static (int X, int Y)? SelfCell(uint myId, List<SwarmMember> members)
+    {
+        foreach (SwarmMember m in members) if (m.Id == myId) return (m.GridX, m.GridY);
+        return null;
     }
 
     /// <summary>True when the configured neighbors already match the desired

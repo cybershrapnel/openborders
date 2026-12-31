@@ -1008,6 +1008,12 @@ public sealed class Session : IInputSink
         List<NeighborConfig>? views = SwarmRosterCodec.PeerViews(_cfg.MachineId, members);
         if (views == null) return;
 
+        // v2.6.7 absolute layout: remember my OWN canonical cell too — the UI
+        // draws my topology there and handoff geometry resolves relative to it.
+        (int SX, int SY)? selfCell = SwarmRosterCodec.SelfCell(_cfg.MachineId, members);
+        bool selfMoved = selfCell != null
+            && (selfCell.Value.SX != _cfg.SelfGridX || selfCell.Value.SY != _cfg.SelfGridY);
+
         // Empty roster IPs (master DNS hiccup) must not wipe a known-good
         // endpoint: keep the currently configured host for that member.
         foreach (NeighborConfig v in views)
@@ -1018,11 +1024,12 @@ public sealed class Session : IInputSink
                 { v.Host = cur.Host; break; }
         }
 
-        if (SwarmRosterCodec.Unchanged(_cfg.Neighbors, views)) return;
+        if (SwarmRosterCodec.Unchanged(_cfg.Neighbors, views) && !selfMoved) return;
 
         int before = _cfg.Neighbors.Count(n => n.IsConfigured);
         Log($"swarm roster adopted (master {masterId}): {before} -> {views.Count} neighbor(s); reloading mesh for the unified grid");
         _cfg.Neighbors = views;
+        if (selfCell != null) { _cfg.SelfGridX = selfCell.Value.SX; _cfg.SelfGridY = selfCell.Value.SY; }
         try { _cfg.Save(); } catch (Exception ex) { Log($"roster config save failed: {ex.Message}"); }
         lock (_stateLock) _swarmRosterGen++;
         // Small jitter (key-rotation pattern) so a whole swarm adopting at
@@ -1066,7 +1073,7 @@ public sealed class Session : IInputSink
         if (zone != null && !WarpZoneLogic.InZone(zone, s, x, y, d.left, d.top, d.right, d.bottom))
             return;
 
-        NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, s);
+        NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, s, _cfg.SelfGridX, _cfg.SelfGridY);
         NeighborSide landSide = s;
         if (neighbor == null || neighbor.MachineId == _cfg.MachineId
             || _mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
@@ -1175,7 +1182,7 @@ public sealed class Session : IInputSink
             if (zone != null && !WarpZoneLogic.InZone(zone, side, pt.x, pt.y, d.left, d.top, d.right, d.bottom))
                 return; // outside this side's warp band — hold the chain
 
-            NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, side);
+            NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, side, _cfg.SelfGridX, _cfg.SelfGridY);
             NeighborSide landSide = side;
             if (neighbor == null || neighbor.MachineId == _cfg.MachineId
                 || _mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))

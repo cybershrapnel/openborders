@@ -252,8 +252,12 @@ public sealed class MatrixPanel : Control
                     Hint, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
 
-        // Center cell: this machine + its real monitor layout.
-        if (_cellRects.TryGetValue((0, 0), out RectangleF center))
+        // v2.6.7: THIS machine's cell — its canonical cell from the swarm roster
+        // (master = (0,0) = lattice center on every screen; nobody re-centers).
+        // Off-lattice fallback keeps the legacy center rendering.
+        (int, int) selfKey = (_cfg.SelfGridX, _cfg.SelfGridY);
+        if (!_cellRects.ContainsKey(selfKey)) selfKey = (0, 0);
+        if (_cellRects.TryGetValue(selfKey, out RectangleF center))
         {
             using GraphicsPath cpath = Rounded(center, 10);
             using (SolidBrush cf = new(CenterFill)) g.FillPath(cf, cpath);

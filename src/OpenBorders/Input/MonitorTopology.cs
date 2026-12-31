@@ -216,21 +216,26 @@ public static class MonitorTopology
     /// direction) wins; otherwise the nearest diagonal neighbor in that
     /// half-plane is the fallback, so line-, L-, and staggered grids all hand
     /// off sensibly. Null when no configured neighbor lies in that direction.</summary>
-    public static NeighborConfig? PickNeighborForExit(IReadOnlyList<NeighborConfig> neighbors, NeighborSide exit)
+    public static NeighborConfig? PickNeighborForExit(IReadOnlyList<NeighborConfig> neighbors, NeighborSide exit,
+        int selfX = 0, int selfY = 0)
     {
         NeighborConfig? best = null;
         int bestScore = int.MaxValue;
         foreach (NeighborConfig n in neighbors)
         {
             if (!n.IsConfigured) continue;
+            // v2.6.7: cells may be ABSOLUTE (canonical, from the swarm roster) —
+            // resolve the direction relative to MY cell. Default (0,0) keeps the
+            // legacy relative-layout behavior (and the self-test fixtures) intact.
+            int rx = n.GridX - selfX, ry = n.GridY - selfY;
             int fwd, lat;
             bool aligned;
             switch (exit)
             {
-                case NeighborSide.Right: fwd = n.GridX; lat = n.GridY; aligned = lat == 0; break;
-                case NeighborSide.Left: fwd = -n.GridX; lat = n.GridY; aligned = lat == 0; break;
-                case NeighborSide.Down: fwd = n.GridY; lat = n.GridX; aligned = lat == 0; break;
-                default: fwd = -n.GridY; lat = n.GridX; aligned = lat == 0; break; // Up
+                case NeighborSide.Right: fwd = rx; lat = ry; aligned = lat == 0; break;
+                case NeighborSide.Left: fwd = -rx; lat = ry; aligned = lat == 0; break;
+                case NeighborSide.Down: fwd = ry; lat = rx; aligned = lat == 0; break;
+                default: fwd = -ry; lat = rx; aligned = lat == 0; break; // Up
             }
             if (fwd <= 0) continue; // not in this half-plane at all
             // Aligned neighbors always beat diagonals; among those, nearest wins.
@@ -258,5 +263,32 @@ public static class MonitorTopology
             { bestScore = score; best = n; }
         }
         return best;
+    }
+
+    /// <summary>Direction-aware edge resolution (v2.6.2): which side (if any)
+    /// the travel direction (dx,dy) just crossed, given which edges are hit.
+    /// Movement TOWARD an edge — or zero movement clamped at it — fires; an
+    /// edge hit while moving AWAY never does (the old direction-ignoring
+    /// fallback re-granted focus at edges the cursor was leaving: grant storms
+    /// during boundary jitter). Dominant axis decides for diagonals. Pure
+    /// function; covered by self-test step31.</summary>
+    public static NeighborSide? EdgeSideForTravel(int dx, int dy,
+        bool rightHit, bool leftHit, bool downHit, bool upHit)
+    {
+        if (Math.Abs(dx) >= Math.Abs(dy))
+        {
+            if (dx > 0 && rightHit) return NeighborSide.Right;
+            if (dx < 0 && leftHit) return NeighborSide.Left;
+            if (dx == 0 && rightHit) return NeighborSide.Right;
+            if (dx == 0 && leftHit) return NeighborSide.Left;
+        }
+        else
+        {
+            if (dy > 0 && downHit) return NeighborSide.Down;
+            if (dy < 0 && upHit) return NeighborSide.Up;
+            if (dy == 0 && downHit) return NeighborSide.Down;
+            if (dy == 0 && upHit) return NeighborSide.Up;
+        }
+        return null;
     }
 }
