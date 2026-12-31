@@ -117,7 +117,8 @@ public sealed class Session : IInputSink
 
     // v2.6.10: post-landing grant-back window (the bounce fix). After I take
     // focus via a grant, I refuse to hand focus straight back to that same
-    // machine for 2s unless the cursor travels >200px from the landing point.
+    // machine for 2s (flat — v2.6.11 removed the distance escape that
+    // boundary oscillation kept tripping).
     private uint _grantBackSourceId;
     private long _grantBackUntil;
     private int _grantBackAnchorX = -1, _grantBackAnchorY = -1;
@@ -1119,16 +1120,18 @@ public sealed class Session : IInputSink
         long gbNowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
         if (neighbor.MachineId == _grantBackSourceId && gbNowMs < _grantBackUntil)
         {
+            // v2.6.11: FLAT window — no distance escape. The 200px escape fired
+            // on boundary oscillation (forwarded hand movement crosses 200px
+            // back and forth at the edge), cleared the window, and the re-grant
+            // rode through -> 300-400ms ping-pong ("109 won't let the mouse
+            // leave or enter"). Within the window the grant-back is ALWAYS
+            // suppressed; a deliberate return just waits out the 2s.
             Native.GetCursorPos(out Native.POINT gbPt);
             int gbDist = _grantBackAnchorX < 0
                 ? 0
                 : Math.Abs(gbPt.x - _grantBackAnchorX) + Math.Abs(gbPt.y - _grantBackAnchorY);
-            if (gbDist <= 200)
-            {
-                Log($"grant-back to machine {neighbor.MachineId} suppressed (post-landing window, {gbDist}px from landing)");
-                return;
-            }
-            _grantBackUntil = 0; // deliberate return — allow it
+            Log($"grant-back to machine {neighbor.MachineId} suppressed (post-landing window, {gbDist}px from landing)");
+            return;
         }
 
         // Landing ratios (v2, monitor-aware): the across-axis position is
@@ -1265,6 +1268,15 @@ public sealed class Session : IInputSink
             _suppressAnchorY = pt.y;
             _reclaimGuardSide = side;
             _reclaimGuardUntil = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + 3000;
+            // v2.6.11: the grant-back window must guard the chain path too —
+            // the .109 ping-pong rode "chained edge handoff: granting focus
+            // onward" straight past the TryEdgeHandoff-only guard.
+            long cbNowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+            if (neighbor.MachineId == _grantBackSourceId && cbNowMs < _grantBackUntil)
+            {
+                Log($"chained grant-back to machine {neighbor.MachineId} suppressed (post-landing window)");
+                return;
+            }
             _pendingGrantTarget = neighbor.MachineId;
             _relayParking = true; // on ack: park my (now stale) cursor
             SendFocusGrant(neighbor.MachineId, ratioX, ratioY, landMonitor);
