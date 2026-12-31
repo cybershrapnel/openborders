@@ -63,6 +63,26 @@ public sealed class NeighborConfig
     };
 }
 
+/// <summary>One operator-seeded static peer routing entry (AppConfig.StaticPeerAgents):
+/// lets a brain reach a peer's agent endpoint WITHOUT that peer's share
+/// checkbox — the operator pastes the peer's agent token into THIS machine's
+/// config. Same trust level as AgentToken (local config file, never synced,
+/// masked in audits). Mesh-shared credentials (AgentCred=21) overwrite the
+/// entry on link-up; static entries survive link loss.</summary>
+public sealed class StaticPeerAgent
+{
+    /// <summary>Peer machine id (1..254). 0 = invalid (entry skipped).</summary>
+    public uint MachineId { get; set; }
+    /// <summary>Display name (informational).</summary>
+    public string Name { get; set; } = "";
+    /// <summary>Peer's agent endpoint IP/hostname.</summary>
+    public string Ip { get; set; } = "";
+    /// <summary>Peer's agent endpoint TCP port (default 15411).</summary>
+    public int Port { get; set; } = 15411;
+    /// <summary>Peer's agent token. Empty = invalid (entry skipped).</summary>
+    public string Token { get; set; } = "";
+}
+
 /// <summary>
 /// Persistent configuration, stored as JSON in %APPDATA%\OpenBorders\config.json.
 /// (The original MWB keeps its settings in HKCU\SOFTWARE\Microsoft\MouseWithoutBorders;
@@ -130,6 +150,11 @@ public sealed class AppConfig
     /// encrypted mesh link (on link-up) so a peer's brain can route to our
     /// agent endpoint. OFF by default - explicit opt-in per machine.</summary>
     public bool AgentShareWithGrid { get; set; } = false;
+    /// <summary>Static peer agent credentials (v2.5.1): operator-seeded
+    /// routing entries so this machine's brain can reach a peer's agent
+    /// endpoint WITHOUT the peer's share checkbox (e.g. a peer stuck on an
+    /// old build). Additive field: older configs omit it (empty list).</summary>
+    public List<StaticPeerAgent> StaticPeerAgents { get; set; } = new();
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 

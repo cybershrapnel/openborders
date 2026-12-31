@@ -141,3 +141,21 @@ reconnects to the new instance (that is expected, not a failure).
 Distribution without GitHub tokens on the fleet: the main PC serves the new
 exe over plain http on the LAN (allowed for RFC1918 hosts), and peers pull
 from it — no bearer token ever reaches a peer.
+
+
+## Static peer credentials (v2.5.1): routing without peer cooperation
+
+`AppConfig.StaticPeerAgents` seeds the brain's routing table straight from
+this machine's config — no share checkbox, no mesh AgentCred exchange needed
+on the peer side. Each entry: `{MachineId, Name, Ip, Port, Token}` — the
+peer's agent endpoint + its agent token (same trust level as AgentToken:
+local config file only, never synced, masked in audits).
+
+- Injected at Session start (before the brain), so `machines`/`act` see them
+  immediately. A mesh-shared credential for the same id overwrites the entry
+  on link-up (fresher ip/name); static entries SURVIVE link loss — the agent
+  endpoint is independent of the mesh link.
+- Invalid entries are skipped (own id, id 0, empty token, port <= 0).
+- Self-test step28: injection filtering + a headless Session whose brain
+  routes live to a local agent with zero mesh sharing, plus the gated-method
+  double-gate through a static peer.

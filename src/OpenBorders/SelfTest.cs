@@ -2206,6 +2206,104 @@ public static class SelfTest
                 foreach (string s in step27) Console.WriteLine("      - " + s);
                 failures.AddRange(step27.Select(s => "step27: " + s));
             }
+
+            // ---- step28: static peer credentials (v2.5.1) — config-seeded
+            // brain routing. (1) InjectStaticPeers filtering semantics.
+            // (2) Production E2E: a headless Session whose brain routes LIVE
+            // to a local agent with ZERO mesh sharing (the operator seeded
+            // the credential in config), plus the gated-method double-gate
+            // through a static peer.
+            {
+                List<string> step28 = new();
+                Session? sc = null;
+                AgentServer? staticAgent = null;
+                try
+                {
+                    // 1. Injection semantics: the valid entry lands; invalid
+                    //    ones (id 0, own id, empty token, port 0) are skipped.
+                    var store = new Dictionary<uint, Session.PeerCred>();
+                    var cfgI = new AppConfig { MachineId = 1 };
+                    cfgI.StaticPeerAgents.Add(new StaticPeerAgent { MachineId = 42, Name = "TEST42", Ip = "127.0.0.1", Port = 1234, Token = "t" });
+                    cfgI.StaticPeerAgents.Add(new StaticPeerAgent { MachineId = 0, Token = "x" });
+                    cfgI.StaticPeerAgents.Add(new StaticPeerAgent { MachineId = 1, Token = "y" });
+                    cfgI.StaticPeerAgents.Add(new StaticPeerAgent { MachineId = 7, Token = "" });
+                    cfgI.StaticPeerAgents.Add(new StaticPeerAgent { MachineId = 8, Port = 0, Token = "z" });
+                    List<uint> seeded = Session.InjectStaticPeers(cfgI, store);
+                    if (seeded.Count != 1 || seeded[0] != 42 || store.Count != 1)
+                        step28.Add("InjectStaticPeers filtering wrong: seeded=" + seeded.Count + " store=" + store.Count);
+                    else if (store[42].Name != "TEST42" || store[42].Port != 1234 || store[42].Token != "t")
+                        step28.Add("InjectStaticPeers field mismatch");
+
+                    // 2. Production E2E through a real Session + brain.
+                    string aTok = Guid.NewGuid().ToString("N");
+                    staticAgent = new AgentServer(new AppConfig
+                    {
+                        MachineId = 42,
+                        MachineName = "SELFTEST-STATIC42",
+                        Port = 15506,
+                        Key = Guid.NewGuid().ToString("N"),
+                        AgentModeEnabled = true,
+                        AgentPort = 0,
+                        AgentToken = aTok,
+                        AgentDryRun = false,
+                        SavePathOverride = TestConfigPath("cfg-42"),
+                    });
+                    staticAgent.Start();
+                    int aPort = staticAgent.ListenPort;
+                    if (aPort <= 0) step28.Add("static-test agent did not pick a listen port");
+
+                    var cfgC = new AppConfig
+                    {
+                        MachineId = 30,
+                        MachineName = "SELFTEST-SC30",
+                        Port = 15505,
+                        Key = Guid.NewGuid().ToString("N"),
+                        ShareClipboard = false,
+                        AgentModeEnabled = false,
+                        BrainModeEnabled = true,
+                        BrainPort = 15605,
+                        BrainToken = Guid.NewGuid().ToString("N"),
+                        BrainBind = "127.0.0.1",
+                        SavePathOverride = TestConfigPath("cfg-30"),
+                    };
+                    cfgC.StaticPeerAgents.Add(new StaticPeerAgent
+                    {
+                        MachineId = 42,
+                        Name = "SELFTEST-STATIC42",
+                        Ip = "127.0.0.1",
+                        Port = aPort,
+                        Token = aTok,
+                    });
+                    sc = new Session(cfgC);
+                    sc.Start(installInputHooks: false);
+                    Thread.Sleep(400); // listener backlog margin
+
+                    string bTok = cfgC.BrainToken;
+                    (_, string m1) = AgentAuthedCall(15605, bTok, "{\"id\":1,\"method\":\"machines\"}");
+                    if (!m1.Contains("SELFTEST-STATIC42"))
+                        step28.Add("static peer missing from brain machines: " + m1.Substring(0, Math.Min(220, m1.Length)));
+
+                    (_, string p1) = AgentAuthedCall(15605, bTok,
+                        "{\"id\":2,\"method\":\"act\",\"args\":{\"machine\":42,\"method\":\"ping\",\"live\":true}}");
+                    if (!p1.Contains("routed") || !p1.Contains("2.5"))
+                        step28.Add("static-peer live route failed: " + p1.Substring(0, Math.Min(220, p1.Length)));
+
+                    (_, string p2) = AgentAuthedCall(15605, bTok,
+                        "{\"id\":3,\"method\":\"act\",\"args\":{\"machine\":42,\"method\":\"update\",\"args\":{\"url\":\"http://127.0.0.1:1/x.exe\",\"confirm\":true}}}");
+                    if (!p2.Contains("dry_run"))
+                        step28.Add("static peer not double-gated: " + p2.Substring(0, Math.Min(160, p2.Length)));
+                }
+                catch (Exception ex) { step28.Add("exception: " + ex.Message); }
+                finally
+                {
+                    try { sc?.Stop(); } catch { }
+                    try { staticAgent?.Dispose(); } catch { }
+                }
+                Console.WriteLine((step28.Count == 0 ? "PASS" : "FAIL")
+                    + "  step28: static peer credentials (injection filtering + headless-Session brain route + double-gate)");
+                foreach (string s in step28) Console.WriteLine("      - " + s);
+                failures.AddRange(step28.Select(s => "step28: " + s));
+            }
         }
         catch (Exception ex)
         {

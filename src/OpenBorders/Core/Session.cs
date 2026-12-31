@@ -156,6 +156,14 @@ public sealed class Session : IInputSink
             catch (Exception ex) { Log($"agent server failed to start: {ex.Message}"); _agentServer = null; }
         }
 
+        // Static peer agent credentials (v2.5.1): operator-seeded routing
+        // entries so the brain can reach peers without their cooperation.
+        // Injected before the brain starts so the first machines/act call
+        // already sees them; mesh-shared creds overwrite on link-up; static
+        // entries survive link loss (the agent endpoint != the mesh link).
+        foreach (uint sid in InjectStaticPeers(_cfg, _peerCreds))
+            Log($"static peer credential seeded: machine {sid} (brain can route to it)");
+
         // Brain mode (freefall variant): the grid orchestrator. Same lifecycle
         // as the agent endpoint; fails closed on an empty token (Start refuses).
         // Config saves tear the session down and rebuild it, and every re-link
@@ -656,8 +664,13 @@ public sealed class Session : IInputSink
             }
             else
             {
-                // Credential shares are link-scoped: drop them when the link drops.
-                _peerCreds.TryRemove(peerId, out _);
+                // Credential shares are link-scoped: drop them when the link
+                // drops. Static (operator-seeded) entries are config-scoped and
+                // survive — the agent endpoint is independent of the mesh link.
+                bool staticSeeded = false;
+                foreach (StaticPeerAgent sp in _cfg.StaticPeerAgents)
+                    if (sp != null && sp.MachineId == peerId) { staticSeeded = true; break; }
+                if (!staticSeeded) _peerCreds.TryRemove(peerId, out _);
                 if (_controlledBy == peerId)
                 {
                     _controlledBy = 0;
@@ -730,6 +743,23 @@ public sealed class Session : IInputSink
         }
         _peerCreds[p.Src] = new PeerCred(name, ip, p.PData, token);
         Log($"machine {p.Src}" + (name.Length > 0 ? $" ({name})" : "") + " shared agent credentials (brain can route to it)");
+    }
+
+    /// <summary>Inject operator-seeded static peer credentials (v2.5.1) into
+    /// the routing store; returns the seeded ids. Invalid entries (own id,
+    /// id 0, empty token, port &lt;= 0) are skipped. Config-scoped, not
+    /// link-scoped: the disconnect cleanup deliberately keeps them.</summary>
+    internal static List<uint> InjectStaticPeers(AppConfig cfg, IDictionary<uint, PeerCred> store)
+    {
+        var seeded = new List<uint>();
+        foreach (StaticPeerAgent sp in cfg.StaticPeerAgents)
+        {
+            if (sp == null || sp.MachineId == 0 || sp.MachineId == cfg.MachineId) continue;
+            if (string.IsNullOrEmpty(sp.Token) || sp.Port <= 0) continue;
+            store[sp.MachineId] = new PeerCred(sp.Name ?? "", sp.Ip ?? "", sp.Port, sp.Token);
+            seeded.Add(sp.MachineId);
+        }
+        return seeded;
     }
 
     // ------------------------------------------------------------------
