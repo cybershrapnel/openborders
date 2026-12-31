@@ -307,15 +307,19 @@ public sealed class AppConfig
             problems.Add("This machine needs a name.");
 
         var seenIds = new HashSet<uint> { MachineId };
-        var seenCells = new HashSet<(int, int)>();
+        // v2.6.9: absolute layout — own cell is (SelfGridX, SelfGridY), NOT a
+        // hardcoded (0,0): the master legitimately sits at (0,0) on EVERY
+        // guest's map, and the old check forced the setup page on every guest
+        // at start ("Neighbor 'ripper' sits on this machine's own cell").
+        var seenCells = new HashSet<(int, int)> { (SelfGridX, SelfGridY) };
         foreach (NeighborConfig n in Neighbors.Where(n => n.IsConfigured))
         {
             if (n.MachineId == 0 || n.MachineId > 254)
                 problems.Add($"Neighbor '{n.Name}' has an invalid machine id.");
             else if (!seenIds.Add(n.MachineId))
                 problems.Add($"Machine id {n.MachineId} is used by more than one machine in the grid.");
-            if (n.GridX == 0 && n.GridY == 0)
-                problems.Add($"Neighbor '{n.Name}' sits on this machine's own cell — move it in the matrix.");
+            if (n.GridX == SelfGridX && n.GridY == SelfGridY)
+                problems.Add($"Neighbor '{n.Name}' sits on this machine's own cell ({SelfGridX},{SelfGridY}) — move it in the matrix.");
             else if (!seenCells.Add((n.GridX, n.GridY)))
                 problems.Add($"Two neighbors occupy cell ({n.GridX},{n.GridY}) — drag one to a different cell.");
             if (n.Host.Trim().Length == 0)
