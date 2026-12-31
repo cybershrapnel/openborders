@@ -44,7 +44,7 @@ public sealed class SetupForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(560, 1690);
+        ClientSize = new Size(560, 1726);
         AutoScroll = true; // short working area => scroll instead of hiding buttons
 
         BuildUi(cfg);
@@ -529,7 +529,7 @@ public sealed class SetupForm : Form
         // ---- card 7: brain mode (freefall variant) — grid orchestrator ----
         Panel card6 = Theme.CardPanel();
         card6.Location = new Point(24, 1406);
-        card6.Size = new Size(512, 178);
+        card6.Size = new Size(512, 214);
         Controls.Add(card6);
 
         card6.Controls.Add(Theme.SectionTitle("Brain (freefall variant)"));
@@ -595,26 +595,39 @@ public sealed class SetupForm : Form
         _lblBrainStatus.Size = new Size(480, 44);
         card6.Controls.Add(_lblBrainStatus);
 
+        _chkSwarmSync = new CheckBox
+        {
+            Text = "Sync my layout with the swarm master (off = dev mode: keep my local layout)",
+            ForeColor = Theme.Fg,
+            BackColor = Theme.Card,
+            Font = new Font("Segoe UI", 9f),
+            AutoSize = true,
+            Location = new Point(16, 172),
+            Checked = cfg.SwarmLayoutSync,
+            UseMnemonic = false,
+        };
+        card6.Controls.Add(_chkSwarmSync);
+
         // ---- error + action buttons ----
         _lblError = new Label
         {
             AutoSize = true,
             ForeColor = Theme.RedSoft,
             Font = new Font("Segoe UI", 8.5f),
-            Location = new Point(24, 1598),
+            Location = new Point(24, 1634),
             MaximumSize = new Size(512, 0),
             UseMnemonic = false,
         };
         Controls.Add(_lblError);
 
         Button btnCancel = Theme.FlatButton("Run in tray");
-        btnCancel.Location = new Point(272, 1642);
+        btnCancel.Location = new Point(272, 1678);
         btnCancel.Size = new Size(120, 34);
         btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
 
         Button btnSave = Theme.AccentButton("Save && connect");
-        btnSave.Location = new Point(400, 1642);
+        btnSave.Location = new Point(400, 1678);
         btnSave.Size = new Size(136, 34);
         btnSave.Click += (_, _) => TrySave();
         Controls.Add(btnSave);
@@ -750,6 +763,7 @@ public sealed class SetupForm : Form
     CheckBox _chkAgentShare = null!;
     Label _lblAgentStatus = null!;
     CheckBox _chkBrain = null!;
+    CheckBox _chkSwarmSync = null!;
     TextBox _txtBrainToken = null!;
     TextBox _txtBrainBind = null!;
     NumericUpDown _numBrainPort = null!;
@@ -807,6 +821,11 @@ public sealed class SetupForm : Form
             BrainPort = (int)_numBrainPort.Value,
             BrainToken = brainToken,
             BrainBind = string.IsNullOrWhiteSpace(_txtBrainBind.Text) ? "127.0.0.1" : _txtBrainBind.Text.Trim(),
+            SwarmLayoutSync = _chkSwarmSync.Checked,
+            // Probe-notice settings are not edited here - carry them over or a
+            // settings save would reset them to defaults.
+            ProbeNotify = _cfg.ProbeNotify,
+            ProbeNotifyIgnoreIps = new List<string>(_cfg.ProbeNotifyIgnoreIps),
             FileDropDir = string.IsNullOrWhiteSpace(_txtDropDir.Text) ? null : _txtDropDir.Text.Trim(),
             FirstRun = false,
         };
