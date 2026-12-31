@@ -27,6 +27,12 @@ namespace OpenBorders.Core;
 ///   Take-back      Win+L / hotkeys on a driven machine are purely local:
 ///                 drop _controlledBy, unpark, re-inject the key. Yield tells
 ///                 the old target to park its now-stale cursor.
+///   Override       A driven machine's PHYSICAL mouse always wins: moves pass
+///                 through the hook (the hidden parked cursor tracks the
+///                 mouse), pushing it to a desktop edge reclaims focus, and a
+///                 driver silent for >10 s is reclaimed by a watchdog. Link
+///                 loss and Bye packets reclaim too; buttons left down by a
+///                 departing injector are released on disconnect.
 ///
 /// Threading: hooks fire on the UI thread; packets arrive on mesh receive
 /// threads. All state mutations go through _stateLock; injection itself is
@@ -58,6 +64,11 @@ public sealed class Session : IInputSink
     private uint _allHost;                 // machine id hosting ALL mode
     private bool _cursorParked;
     private bool _relayParking;            // set when a chaining grant is in flight
+
+    // ---- input-override safety (2026-12-31) ----
+    private readonly Dictionary<uint, long> _lastPeerRx = new(); // peer id -> last packet tick
+    private System.Threading.Timer? _staleTimer;               // driver-silence watchdog
+    private uint _lastInputPeer;              // peer whose input we inject (stuck-button cleanup)
 
     // ---- focus lock (v2.1): grid-wide input pin ----
     private uint _lockTarget;              // 0 = unlocked; else machine id owning ALL input
@@ -109,6 +120,11 @@ public sealed class Session : IInputSink
         _mesh.StatusChanged += () => StatusChanged?.Invoke();
         _mesh.Start();
 
+        // Driver-silence watchdog: reclaims focus if the machine driving me
+        // stops sending anything (heartbeats are 2 s apart; 10 s = 5 misses).
+        _staleTimer = new System.Threading.Timer(_ => CheckStaleDriver(), null,
+            TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(1));
+
         _clipboard = new ClipboardSync(_cfg, this) { PollingEnabled = _clipboardPolling };
 
         // Virtual screens sideband (grid port + 102): view-only streaming of
@@ -145,6 +161,8 @@ public sealed class Session : IInputSink
 
     public void Stop()
     {
+        try { _staleTimer?.Dispose(); } catch { }
+        _staleTimer = null;
         try { _clipboard?.Stop(); } catch { }
         try { InputHooks.Uninstall(); } catch { }
         try
@@ -259,6 +277,69 @@ public sealed class Session : IInputSink
         SendMouse(target, (int)ev, wheelData, 0, 0);
     }
 
+    /// <summary>Physical-mouse override: called from the mouse hook for every
+    /// local move while DRIVEN (moves pass through the hook, so the hidden
+    /// parked cursor tracks the physical mouse). When the local user pushes
+    /// the cursor to a desktop edge, focus is reclaimed — the main system
+    /// mouse ALWAYS overrides remote/virtual control. Returns true when the
+    /// move reclaimed focus.</summary>
+    public bool OnDrivenMouseMove(int x, int y)
+    {
+        lock (_stateLock)
+        {
+            if (_controlledBy == 0 || _allMode) return false;
+            Native.RECT d = Native.GetVirtualDesktopBounds();
+            bool atEdge = x <= d.left + 1 || x >= d.right - 1 || y <= d.top + 1 || y >= d.bottom - 1;
+            if (!atEdge) return false;
+            TakeBackFocusLocked($"local mouse override: focus reclaimed at desktop edge ({x},{y})");
+            // The reclaimed cursor sits ON the edge: arm hysteresis so the
+            // re-armed Owner-mode edge detection doesn't instantly hand off.
+            ArmHysteresisForLanding(x, y);
+            return true;
+        }
+    }
+
+    /// <summary>Drop the driven state and take focus back: yield the old
+    /// target (it parks its now-stale cursor), unpark locally, and release any
+    /// stuck injected buttons. Caller holds _stateLock.</summary>
+    private void TakeBackFocusLocked(string reason)
+    {
+        uint old = _controlledBy;
+        if (old != 0)
+            TrySend(Packet.Create(PacketType.Yield, _cfg.MachineId, old), old);
+        _controlledBy = 0;
+        _lastForwardX = -1;
+        UnparkCursorLocked();
+        Injector.ReleaseAll();
+        Log(reason);
+        StatusChanged?.Invoke();
+    }
+
+    /// <summary>Watchdog tick: reclaim focus if the machine driving me went
+    /// silent (its 2 s heartbeats stopped — app dead, machine off, or a
+    /// half-open link). 10 s ≈ five missed heartbeats.</summary>
+    public bool CheckStaleDriver() => CheckStaleDriver(Environment.TickCount64, 10_000);
+
+    internal bool CheckStaleDriver(long nowMs, long staleAfterMs)
+    {
+        lock (_stateLock)
+        {
+            if (_controlledBy == 0) return false;
+            if (!_lastPeerRx.TryGetValue(_controlledBy, out long last)) return false;
+            if (nowMs - last < staleAfterMs) return false;
+            uint old = _controlledBy;
+            TakeBackFocusLocked($"driver {old} silent >{staleAfterMs / 1000}s; focus reclaimed locally");
+            return true;
+        }
+    }
+
+    /// <summary>Self-test: pretend the given peer's last packet arrived
+    /// `agoMs` ago (driver-silence watchdog coverage).</summary>
+    internal void SelfTestBackdateRx(uint peerId, long agoMs)
+    {
+        lock (_stateLock) _lastPeerRx[peerId] = Environment.TickCount64 - agoMs;
+    }
+
     public void OnKeyEventForward(ushort vk, ushort scan, byte keyFlags)
     {
         uint target;
@@ -315,6 +396,8 @@ public sealed class Session : IInputSink
 
     private void OnPacket(Packet p)
     {
+        // Liveness for the driver-silence watchdog (any packet counts).
+        lock (_stateLock) _lastPeerRx[p.Src] = Environment.TickCount64;
         switch (p.Type)
         {
             case PacketType.InputMouse: HandleInputMouse(p); break;
@@ -351,6 +434,7 @@ public sealed class Session : IInputSink
 
     private void HandleInputMouse(Packet p)
     {
+        lock (_stateLock) _lastInputPeer = p.Src;
         // Acceptance rule: input from any key-authenticated peer is accepted.
         // A machine only ever receives input from machines that declared it
         // as their driver (_controlledBy), or — in ALL mode — from anyone,
@@ -401,6 +485,7 @@ public sealed class Session : IInputSink
 
     private void HandleInputKey(Packet p)
     {
+        lock (_stateLock) _lastInputPeer = p.Src;
         // Acceptance: any authenticated peer (see HandleInputMouse note).
         Injector.Key(p.VK, p.Scan, p.KeyFlags);
         InjectedMouse?.Invoke(MouseEvents.None, 0, p.VK); // reused as "key injected" signal for self-test
@@ -551,6 +636,13 @@ public sealed class Session : IInputSink
                     _controlledBy = 0;
                     UnparkCursorLocked();
                     Log($"driver {peerId} link lost; focus reclaimed locally ({detail})");
+                }
+                if (_lastInputPeer == peerId)
+                {
+                    // The departing peer was injecting input here: release any
+                    // button it left logically down (stuck-drag insurance).
+                    Injector.ReleaseAll();
+                    _lastInputPeer = 0;
                 }
                 if (_pendingGrantTarget == peerId)
                     _pendingGrantTarget = 0;

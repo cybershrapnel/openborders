@@ -31,6 +31,14 @@ public interface IInputSink
     /// coordinates (ALL mode).</summary>
     void OnMouseEventForward(MouseEvents ev, int wheelData, int cursorX, int cursorY);
 
+    /// <summary>A local physical mouse MOVE while this machine is DRIVEN.
+    /// Moves pass through the hook (the hidden parked cursor follows the
+    /// physical mouse so deltas stay real); the session reclaims focus when
+    /// the cursor reaches a desktop edge — the physical mouse ALWAYS
+    /// overrides remote control. Returns true when focus was reclaimed and
+    /// the event should pass through natively.</summary>
+    bool OnDrivenMouseMove(int x, int y);
+
     /// <summary>A local key event to forward to the focus owner (or broadcast).</summary>
     void OnKeyEventForward(ushort vk, ushort scan, byte keyFlags);
 
@@ -58,10 +66,12 @@ public enum HotkeyAction
 ///  * Our own injected events are tagged with dwExtraInfo = "OBMK" and are
 ///    always passed through without processing (no echo, no self-edge-trigger).
 ///  * When this machine is DRIVEN, its cursor is parked (hidden, moved to the
-///    desktop center) so low-level hook deltas keep reflecting real device
-///    movement instead of going to zero at a clamped screen edge. The original
-///    leaves the cursor clamped at the edge, which stalls forwarding until the
-///    user changes direction; parking fixes that.
+///    desktop center). Moves are NOT suppressed — the hidden cursor follows
+///    the physical mouse so hook positions yield real deltas; suppressing them
+///    froze every delta at zero (the driven mouse moved nothing). Buttons and
+///    wheel ARE suppressed and forwarded. Pushing the hidden cursor to a
+///    desktop edge reclaims focus locally (physical-mouse override), and the
+///    session's watchdog reclaims focus from a driver that goes silent.
 ///  * Skip-processing windows cover SetCursorPos side effects (SetCursorPos
 ///    events carry no marker).
 /// </summary>
@@ -154,8 +164,21 @@ public static class InputHooks
                 return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
 
             case FocusMode.Driven:
-                // Suppress locally; forward everything (moves included — the
-                // parked cursor in the desktop center keeps deltas real).
+                // Moves PASS THROUGH: the hidden parked cursor follows the
+                // physical mouse, so hook positions yield real deltas. (The
+                // old blanket suppression froze the cursor at the park point:
+                // every delta computed to zero and the driven machine's mouse
+                // moved nothing on the peer — the 2026-12-31 "cursor stuck in
+                // place, local mouse dead" trap.) If the session reclaims
+                // focus at a desktop edge (physical override), the move also
+                // passes through natively; OnMouseEventForward is a no-op then.
+                if (wm == 0x200)
+                {
+                    _sink.OnDrivenMouseMove(info.pt.x, info.pt.y);
+                    _sink.OnMouseEventForward(MouseEvents.Move, 0, info.pt.x, info.pt.y);
+                    return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+                }
+                // Buttons and wheel: suppress locally; forward to the owner.
                 _sink.OnMouseEventForward(WmToMouseEvents(wm), data, info.pt.x, info.pt.y);
                 return (IntPtr)1;
         }

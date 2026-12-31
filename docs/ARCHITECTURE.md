@@ -25,7 +25,7 @@ One process, one tray app. Five kinds of execution context:
 │   callbacks arrive on the UI thread's message pump)                 │
 │   Input/InputHooks.cs: WH_MOUSE_LL + WH_KEYBOARD_LL                 │
 │   • Owner mode: watch cursor for edge handoff, pass input through   │
-│   • Driven mode: suppress local input, forward to the driver        │
+│   • Driven mode: moves pass through; buttons+wheel forwarded        │
 │                                                                     │
 │  CLIPBOARD STA THREAD (Core/ClipboardSync.cs)                       │
 │   • event-driven: WM_CLIPBOARDUPDATE wakes the STA thread (COM here) │
@@ -99,7 +99,7 @@ Focus modes (`InputHooks.FocusMode`):
 | Mode | When | Hook behavior |
 |---|---|---|
 | `Owner` | nobody drives me | pass input through; watch cursor for edge handoff; hotkeys local |
-| `Driven` | `_controlledBy = X` | suppress all local input; forward every event to X |
+| `Driven` | `_controlledBy = X` | moves PASS THROUGH the hook (the hidden parked cursor tracks the physical mouse, so deltas stay real — suppressing moves froze every delta at zero); buttons/wheel are suppressed and forwarded to X; pushing the cursor to a desktop edge reclaims focus locally (physical-mouse override); a driver silent >10 s is reclaimed by a watchdog |
 | `AllHost` | ALL-mode on (any machine) | pass input through natively AND broadcast copies to all peers |
 | `AllPeer` | (legacy) | Session now reports `AllHost` for everyone in ALL mode; hooks keep AllPeer as a defensive alias |
 

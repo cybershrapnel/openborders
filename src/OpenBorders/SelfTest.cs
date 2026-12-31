@@ -1700,6 +1700,79 @@ public static class SelfTest
                 foreach (string s in step24) Console.WriteLine("      - " + s);
                 failures.AddRange(step24.Select(s => "step24: " + s));
             }
+
+            // ---- step25: physical-mouse override + driver-silence watchdog
+            // (the 2026-12-31 trap: a driven machine's mouse was suppressed
+            // with a dead or stuck driver and there was no escape). Covers
+            // move-delta forwarding regression, desktop-edge reclaim while
+            // driven, and stale-driver auto-reclaim.
+            {
+                List<string> step25 = new();
+                try
+                {
+                    // Normalize: step16 leaves A driven by B; both start free.
+                    if (sa.ControlledBy != 0) { sa.SelfTestTakeBack(); PumpUntil(() => sa.ControlledBy == 0, 2_000); }
+                    if (sb.ControlledBy != 0) { sb.SelfTestTakeBack(); PumpUntil(() => sb.ControlledBy == 0, 2_000); }
+                    Pump(200);
+
+                    // 1. Handoff: A becomes driven by B.
+                    sa.SelfTestTriggerHandoff(NeighborSide.Right);
+                    bool driven = PumpUntil(() => sa.ControlledBy == 2, 5_000);
+                    if (!driven) step25.Add("handoff did not make A driven by B");
+
+                    // 2. Move-delta regression: driven A forwards real deltas,
+                    //    owner B injects them (the zero-delta bug killed this).
+                    int moves = 0, lastPA = 0, lastPB = 0;
+                    void CountMove(MouseEvents ev, int a, int b)
+                    {
+                        if ((ev & MouseEvents.Move) != 0 && (ev & MouseEvents.Relative) != 0) { moves++; lastPA = a; lastPB = b; }
+                    }
+                    sb.InjectedMouse += CountMove;
+                    sa.SelfTestSyntheticMove(23, -11);
+                    Pump(150);
+                    sa.SelfTestSyntheticMove(5, 7);
+                    PumpUntil(() => moves >= 2, 2_000);
+                    sb.InjectedMouse -= CountMove;
+                    if (moves < 2) step25.Add($"forwarded moves lost ({moves}/2)");
+                    else if (lastPA != 5 || lastPB != 7) step25.Add($"delta mismatch: got ({lastPA},{lastPB}), expected (5,7)");
+
+                    // 3. Physical override: a mid-desktop move does NOT reclaim...
+                    Native.RECT vd = Native.GetVirtualDesktopBounds();
+                    int midX = (vd.left + vd.right) / 2, midY = (vd.top + vd.bottom) / 2;
+                    if (sa.OnDrivenMouseMove(midX, midY)) step25.Add("mid-desktop move reclaimed focus (should not)");
+                    // ...but a move at the desktop edge does, exactly once.
+                    bool reclaimed = sa.OnDrivenMouseMove(vd.right - 1, midY);
+                    if (!reclaimed) step25.Add("desktop-edge move did not reclaim focus");
+                    if (!PumpUntil(() => sa.ControlledBy == 0 && !sa.IsCursorParked, 2_000)) step25.Add("A not free/unparked after reclaim");
+                    if (sa.FocusMode != FocusMode.Owner) step25.Add($"focus mode after reclaim: {sa.FocusMode}, expected Owner");
+                    if (!PumpUntil(() => sb.IsCursorParked, 2_000)) step25.Add("B did not park on Yield");
+                    if (sa.OnDrivenMouseMove(midX, midY)) step25.Add("reclaim fired while already free");
+
+                    // 4. Stale-driver watchdog: fresh rx => no reclaim; 11 s
+                    //    silent => reclaimed (by the manual check or the timer).
+                    sa.SelfTestTriggerHandoff(NeighborSide.Right);
+                    driven = PumpUntil(() => sa.ControlledBy == 2, 5_000);
+                    if (!driven) step25.Add("second handoff failed (watchdog setup)");
+                    else
+                    {
+                        if (sa.CheckStaleDriver()) step25.Add("stale check fired on a fresh driver");
+                        sa.SelfTestBackdateRx(2, 11_000);
+                        bool manual = sa.CheckStaleDriver();
+                        bool freed = manual || PumpUntil(() => sa.ControlledBy == 0, 1_500);
+                        if (!freed) step25.Add("stale driver (11 s silent) was not reclaimed");
+                    }
+                }
+                catch (Exception ex) { step25.Add("exception: " + ex.Message); }
+                finally
+                {
+                    try { if (sa.ControlledBy != 0) sa.SelfTestTakeBack(); } catch { }
+                    try { if (sb.ControlledBy != 0) sb.SelfTestTakeBack(); } catch { }
+                }
+                Console.WriteLine((step25.Count == 0 ? "PASS" : "FAIL")
+                    + "  step25: physical-mouse override (desktop-edge reclaim) + driver-silence watchdog + move-delta regression");
+                foreach (string s in step25) Console.WriteLine("      - " + s);
+                failures.AddRange(step25.Select(s => "step25: " + s));
+            }
         }
         catch (Exception ex)
         {
