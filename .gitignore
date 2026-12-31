@@ -16,3 +16,5 @@ obj/
 *.user
 *.suo
 Thumbs.db
+# hot-rollover backups (never commit binaries)
+*.exe.prev

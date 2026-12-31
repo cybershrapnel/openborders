@@ -1999,6 +1999,213 @@ public static class SelfTest
                 foreach (string s in step26) Console.WriteLine("      - " + s);
                 failures.AddRange(step26.Select(s => "step26: " + s));
             }
+
+            // ---- step27: hot rollover (v2.5 self-update) — stage / verify /
+            // sha-refuse / http-policy / gate paths against a local raw-HTTP
+            // source. The spawn+exit path is deliberately NOT exercised here
+            // (it would kill the test process); it is proven live on the real
+            // grid instead.
+            {
+                List<string> step27 = new();
+                string updAudit = Path.Combine(Path.GetTempPath(), "ob-agent-audit27-" + Guid.NewGuid().ToString("N") + ".log");
+                string dryAudit = Path.Combine(Path.GetTempPath(), "ob-agent-audit27d-" + Guid.NewGuid().ToString("N") + ".log");
+                string dryAudit2 = Path.Combine(Path.GetTempPath(), "ob-agent-audit27e-" + Guid.NewGuid().ToString("N") + ".log");
+                string brainAudit = Path.Combine(Path.GetTempPath(), "ob-brain-audit27-" + Guid.NewGuid().ToString("N") + ".log");
+                string? stagedFile = null;
+                AgentServer? updAgent = null;
+                AgentServer? dryAgent = null;
+                AgentServer? dryAgent2 = null;
+                BrainServer? updBrain = null;
+                System.Net.Sockets.TcpListener? httpSrc = null;
+                CancellationTokenSource? httpCts = null;
+                try
+                {
+                    // Local HTTP source serving a dummy "build" (MZ-prefixed).
+                    byte[] blob = new byte[4096];
+                    new Random(27).NextBytes(blob);
+                    blob[0] = (byte)'M'; blob[1] = (byte)'Z';
+                    string blobSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(blob)).ToLowerInvariant();
+                    httpSrc = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                    httpSrc.Start();
+                    int httpPort = ((System.Net.IPEndPoint)httpSrc.LocalEndpoint).Port;
+                    httpCts = new CancellationTokenSource();
+                    CancellationToken ct = httpCts.Token;
+                    _ = Task.Run(async () =>
+                    {
+                        while (!ct.IsCancellationRequested)
+                        {
+                            System.Net.Sockets.TcpClient c;
+                            try { c = await httpSrc.AcceptTcpClientAsync(ct); }
+                            catch { break; }
+                            _ = Task.Run(async () =>
+                            {
+                                using (c)
+                                {
+                                    try
+                                    {
+                                        System.Net.Sockets.NetworkStream ns = c.GetStream();
+                                        byte[] buf = new byte[8192];
+                                        await ns.ReadAsync(buf, ct); // request head; body ignored
+                                        string head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+                                            + blob.Length + "\r\nConnection: close\r\n\r\n";
+                                        await ns.WriteAsync(System.Text.Encoding.ASCII.GetBytes(head), ct);
+                                        await ns.WriteAsync(blob, ct);
+                                        await ns.FlushAsync(ct);
+                                    }
+                                    catch { }
+                                }
+                            });
+                        }
+                    });
+                    string srcUrl = "http://127.0.0.1:" + httpPort + "/test.exe";
+
+                    // Agent endpoint (dry-run OFF) for the stage/refuse tests.
+                    string aTok = Guid.NewGuid().ToString("N");
+                    updAgent = new AgentServer(new AppConfig
+                    {
+                        MachineId = 27,
+                        MachineName = "SELFTEST-UPD27",
+                        Port = 15501,
+                        Key = Guid.NewGuid().ToString("N"),
+                        AgentModeEnabled = true,
+                        AgentPort = 0,
+                        AgentToken = aTok,
+                        AgentDryRun = false,
+                        SavePathOverride = TestConfigPath("cfg-27"),
+                    })
+                    { AuditPathOverride = updAudit };
+                    updAgent.Start();
+                    int aPort = updAgent.ListenPort;
+                    if (aPort <= 0) step27.Add("update-test agent did not pick a listen port");
+
+                    // 1. confirm:true is mandatory (an update stops the app).
+                    (_, string c1) = AgentAuthedCall(aPort, aTok,
+                        "{\"id\":1,\"method\":\"update\",\"args\":{\"url\":\"" + srcUrl + "\"}}");
+                    if (!c1.Contains("confirm:true"))
+                        step27.Add("update without confirm not refused: " + c1.Substring(0, Math.Min(160, c1.Length)));
+
+                    // 2. plain http to a non-loopback host is refused.
+                    (_, string c2) = AgentAuthedCall(aPort, aTok,
+                        "{\"id\":2,\"method\":\"update\",\"args\":{\"url\":\"http://example.invalid/test.exe\",\"confirm\":true}}");
+                    if (!c2.Contains("https"))
+                        step27.Add("non-loopback http not refused: " + c2.Substring(0, Math.Min(160, c2.Length)));
+
+                    // 3. stage_only downloads + verifies without touching the process.
+                    (_, string c3) = AgentAuthedCall(aPort, aTok,
+                        "{\"id\":3,\"method\":\"update\",\"args\":{\"url\":\"" + srcUrl + "\",\"confirm\":true,\"stage_only\":true,\"sha256\":\"" + blobSha + "\"}}");
+                    if (!c3.Contains("\"staged\":true") || !c3.Contains(blobSha))
+                        step27.Add("stage_only failed: " + c3.Substring(0, Math.Min(200, c3.Length)));
+                    else
+                    {
+                        try { stagedFile = System.Text.Json.Nodes.JsonNode.Parse(c3)?["result"]?["path"]?.GetValue<string>(); } catch { }
+                        if (stagedFile == null || !File.Exists(stagedFile))
+                            step27.Add("stage_only left no staged file");
+                        else if (new FileInfo(stagedFile).Length != blob.Length)
+                            step27.Add("staged file size wrong");
+                    }
+
+                    // 4. sha mismatch: refused (staged file deleted by design).
+                    (_, string c4) = AgentAuthedCall(aPort, aTok,
+                        "{\"id\":4,\"method\":\"update\",\"args\":{\"url\":\"" + srcUrl + "\",\"confirm\":true,\"stage_only\":true,\"sha256\":\"" + new string('0', 64) + "\"}}");
+                    if (!c4.Contains("sha256 mismatch"))
+                        step27.Add("wrong sha not refused: " + c4.Substring(0, Math.Min(160, c4.Length)));
+
+                    // 5. AgentDryRun gates update (destructive, like input).
+                    string dTok = Guid.NewGuid().ToString("N");
+                    dryAgent = new AgentServer(new AppConfig
+                    {
+                        MachineId = 29,
+                        MachineName = "SELFTEST-DRY29",
+                        Port = 15502,
+                        Key = Guid.NewGuid().ToString("N"),
+                        AgentModeEnabled = true,
+                        AgentPort = 0,
+                        AgentToken = dTok,
+                        AgentDryRun = true,
+                        SavePathOverride = TestConfigPath("cfg-29"),
+                    })
+                    { AuditPathOverride = dryAudit };
+                    dryAgent.Start();
+                    (_, string c5) = AgentAuthedCall(dryAgent.ListenPort, dTok,
+                        "{\"id\":5,\"method\":\"update\",\"args\":{\"url\":\"" + srcUrl + "\",\"confirm\":true,\"stage_only\":true}}");
+                    if (!c5.Contains("dry_run"))
+                        step27.Add("update not gated by AgentDryRun: " + c5.Substring(0, Math.Min(160, c5.Length)));
+
+                    // 6. Brain double-gate: dry plan (not routed) + live routed
+                    //    into a peer whose own dry-run stops it.
+                    string pTok = Guid.NewGuid().ToString("N");
+                    string bTok = Guid.NewGuid().ToString("N");
+                    dryAgent2 = new AgentServer(new AppConfig
+                    {
+                        MachineId = 28,
+                        MachineName = "SELFTEST-DRY28",
+                        Port = 15503,
+                        Key = Guid.NewGuid().ToString("N"),
+                        AgentModeEnabled = true,
+                        AgentPort = 0,
+                        AgentToken = pTok,
+                        AgentDryRun = true,
+                        SavePathOverride = TestConfigPath("cfg-28"),
+                    })
+                    { AuditPathOverride = dryAudit2 };
+                    dryAgent2.Start();
+                    updBrain = new BrainServer(new AppConfig
+                    {
+                        MachineId = 79,
+                        MachineName = "SELFTEST-BRAIN27",
+                        Port = 15504,
+                        Key = Guid.NewGuid().ToString("N"),
+                        BrainModeEnabled = true,
+                        BrainPort = 0,
+                        BrainToken = bTok,
+                        BrainBind = "127.0.0.1",
+                        SavePathOverride = TestConfigPath("cfg-79"),
+                    })
+                    { AuditPathOverride = brainAudit };
+                    updBrain.Start();
+                    updBrain.SetPeerAgent(28, "SELFTEST-DRY28", "127.0.0.1", dryAgent2.ListenPort, pTok);
+
+                    (_, string c6) = AgentAuthedCall(updBrain.ListenPort, bTok,
+                        "{\"id\":6,\"method\":\"act\",\"args\":{\"machine\":28,\"method\":\"update\",\"args\":{\"url\":\"" + srcUrl + "\",\"confirm\":true}}}");
+                    if (!c6.Contains("dry_run") || !c6.Contains("SELFTEST-DRY28"))
+                        step27.Add("brain update not planned: " + c6.Substring(0, Math.Min(200, c6.Length)));
+                    if (File.Exists(dryAudit2) && File.ReadAllText(dryAudit2).Contains("update"))
+                        step27.Add("brain dry update routed anyway");
+
+                    (_, string c7) = AgentAuthedCall(updBrain.ListenPort, bTok,
+                        "{\"id\":7,\"method\":\"act\",\"args\":{\"machine\":28,\"method\":\"update\",\"args\":{\"url\":\"" + srcUrl + "\",\"confirm\":true},\"live\":true}}");
+                    if (!c7.Contains("routed") || !c7.Contains("dry_run"))
+                        step27.Add("update not double-gated: " + c7.Substring(0, Math.Min(200, c7.Length)));
+
+                    // 7. version reports 2.5 (the rollover-observable bump).
+                    (_, string c8) = AgentAuthedCall(aPort, aTok, "{\"id\":8,\"method\":\"ping\"}");
+                    if (!c8.Contains("2.5"))
+                        step27.Add("version not 2.5.x: " + c8.Substring(0, Math.Min(120, c8.Length)));
+                }
+                catch (Exception ex) { step27.Add("exception: " + ex.Message); }
+                finally
+                {
+                    httpCts?.Cancel();
+                    try { httpSrc?.Stop(); } catch { }
+                    updAgent?.Dispose();
+                    dryAgent?.Dispose();
+                    dryAgent2?.Dispose();
+                    updBrain?.Dispose();
+                    try { if (stagedFile != null && File.Exists(stagedFile)) File.Delete(stagedFile); } catch { }
+                    try
+                    {
+                        foreach (string f in Directory.GetFiles(Path.Combine(Path.GetTempPath(), "OpenBorders-update"), "*.exe"))
+                            File.Delete(f);
+                    }
+                    catch { }
+                    foreach (string ap in new[] { updAudit, dryAudit, dryAudit2, brainAudit })
+                        try { if (File.Exists(ap)) File.Delete(ap); } catch { }
+                }
+                Console.WriteLine((step27.Count == 0 ? "PASS" : "FAIL")
+                    + "  step27: hot rollover (stage/verify/sha-refuse/http-policy/dry-run gate/brain double-gate/version)");
+                foreach (string s in step27) Console.WriteLine("      - " + s);
+                failures.AddRange(step27.Select(s => "step27: " + s));
+            }
         }
         catch (Exception ex)
         {

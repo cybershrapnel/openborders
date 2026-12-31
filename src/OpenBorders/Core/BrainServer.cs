@@ -34,7 +34,7 @@ namespace OpenBorders.Core;
 ///
 /// Dry-run semantics (freefall's default mode, one level up): a call may carry
 /// "live":true. Input-gated methods (click/move/scroll/type/key/drag/
-/// mouse_*/open) are planned and returned - never routed - unless live is
+/// mouse_*/open/update) are planned and returned - never routed - unless live is
 /// true; a dry act_batch is fully planned with nothing routed. Everything
 /// else (shell/clipboard/observation/release) routes immediately, matching
 /// agent-mode posture. The target machine's own AgentDryRun gate stays as a
@@ -409,12 +409,13 @@ public sealed class BrainServer : IDisposable
         }
     }
 
-    /// <summary>Input-injecting methods: planned-only under dry-run unless the
-    /// call carries live:true. Everything else routes immediately (agent-mode
-    /// posture: shell/clipboard/observation are data-side).</summary>
+    /// <summary>Destructive/input methods: planned-only under dry-run unless
+    /// the call carries live:true (update = hot rollover - it stops the
+    /// target). Everything else routes immediately (agent-mode posture:
+    /// shell/clipboard/observation are data-side).</summary>
     private static bool IsGated(string method) =>
         method is "click" or "move" or "scroll" or "type" or "key"
-                 or "drag" or "mouse_down" or "mouse_up" or "open";
+                 or "drag" or "mouse_down" or "mouse_up" or "open" or "update";
 
     private object Act(TcpClient conn, JsonNode? args, out string? error)
     {

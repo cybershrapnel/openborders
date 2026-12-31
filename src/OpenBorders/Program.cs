@@ -9,6 +9,12 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // Headless hot-rollover child (v2.5): replace the running exe with a
+        // staged build, verify, relaunch. Spawned by the agent's `update`
+        // method; fully headless - no GUI, no mutex, no config.
+        if (args.Length >= 4 && args[0].Equals("--rollover", StringComparison.OrdinalIgnoreCase))
+            return HotRollover.RunChild(args);
+
         // Headless end-to-end test (two sessions on loopback). See SelfTest.cs.
         if (args.Any(a => a.Equals("--selftest", StringComparison.OrdinalIgnoreCase)))
             return SelfTest.Run();

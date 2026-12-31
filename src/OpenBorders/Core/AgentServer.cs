@@ -425,10 +425,68 @@ public sealed class AgentServer : IDisposable
             case "batch":
                 return Batch(args, ref error);
 
+            case "update":
+                return UpdateMethod(args, ref error);
+
             default:
                 error = "unknown method: " + method;
                 return null;
         }
+    }
+
+    /// <summary>Hot rollover (v2.5): download a new build, verify sha256 +
+    /// MZ header, preflight target writability, spawn the detached
+    /// --rollover child, answer, then exit so the child replaces + relaunches
+    /// the exe. Gated by AgentDryRun like input (it is destructive).
+    /// stage_only downloads + verifies without touching the running process.
+    /// Optional bearer token: private-repo asset URLs (api.github.com
+    /// .../releases/assets/N needs it + Accept: application/octet-stream);
+    /// masked in the audit log, never persisted.</summary>
+    private object? UpdateMethod(JsonNode? args, ref string? error)
+    {
+        error = null;
+        string url = GetStr(args, "url") ?? "";
+        string? bearer = GetStr(args, "token");
+        string? expectedSha = GetStr(args, "sha256");
+        bool confirm = false, stageOnly = false;
+        try { confirm = args?["confirm"]?.GetValue<bool>() ?? false; } catch { }
+        try { stageOnly = args?["stage_only"]?.GetValue<bool>() ?? false; } catch { }
+        if (url.Length == 0) { error = "url is required"; return null; }
+        if (!confirm) { error = "update requires confirm:true - this stops and replaces the running app"; return null; }
+
+        string staged, sha;
+        long size;
+        try
+        {
+            (staged, sha, size) = HotRollover.DownloadAsync(url, bearer, expectedSha).GetAwaiter().GetResult();
+        }
+        catch (Exception ex) { error = "download/verify failed: " + ex.Message; return null; }
+
+        if (stageOnly)
+        {
+            HotRollover.Log("stage_only complete: " + staged + " sha=" + sha);
+            return new { staged = true, path = staged, sha256 = sha, size, current_version = Version };
+        }
+
+        (string exe, bool writable) = HotRollover.Preflight();
+        if (!writable)
+        {
+            try { File.Delete(staged); } catch { }
+            error = "target directory is not writable - need write access to " + Path.GetDirectoryName(exe);
+            return null;
+        }
+
+        string childPid = HotRollover.SpawnRolloverChild(staged, exe, Environment.ProcessId);
+        // Answer first (the caller gets its ack), then go down so the child
+        // can take over. The mesh peer sees the link drop; the grid re-links
+        // when the new instance starts (and re-shares credentials if opted in).
+        Task.Run(async () =>
+        {
+            await Task.Delay(900);
+            HotRollover.Log("parent exiting for rollover (child=" + childPid + ")");
+            Environment.Exit(0);
+        });
+        return new { rollover_scheduled = true, child = childPid, staged, sha256 = sha, size, target = exe, current_version = Version };
     }
 
     private List<MonitorRect> SafeMonitors()
@@ -779,12 +837,13 @@ public sealed class AgentServer : IDisposable
     private const string DryRunNote =
         "AgentDryRun is on - the action was NOT injected. Check 'Live control' in Setup to enable input injection.";
 
-    /// <summary>Methods the dry-run gate blocks (screen/input side effects).
-    /// release_input is deliberately NOT gated: a panic release must always
-    /// work. shell/clipboard stay live (data-side, capped, audited).</summary>
+    /// <summary>Methods the dry-run gate blocks (screen/input side effects
+    /// plus the destructive hot-rollover `update`). release_input is
+    /// deliberately NOT gated: a panic release must always work.
+    /// shell/clipboard stay live (data-side, capped, audited).</summary>
     private static bool IsInputMethod(string method) =>
         method is "click" or "move" or "scroll" or "type" or "key"
-                 or "drag" or "mouse_down" or "mouse_up" or "open";
+                 or "drag" or "mouse_down" or "mouse_up" or "open" or "update";
 
     private object ListWindows(JsonNode? args, ref string? error)
     {

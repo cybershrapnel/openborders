@@ -197,3 +197,34 @@ schema file for this protocol (they ship JSON Schema +
 cross-implementation spec tests — worth doing before the method set grows
 further), audio state, file transfer through the agent channel, and
 broadcast calls to the whole grid.
+
+
+## Hot rollover (v2.5): `update` — self-update from the grid
+
+The `update` method lets an operator (or the brain, on their behalf) replace
+this machine's exe with a new build and restart — no hands on the keyboard.
+
+- Args: `url` (required), `sha256` (recommended), `confirm:true` (required —
+  this method STOPS the app), `stage_only` (optional: download + verify only,
+  never touches the process), `token` (optional bearer for private-repo asset
+  URLs — masked in the audit log, never persisted).
+- Flow: download (200 MB cap; plain http only for loopback/RFC1918 hosts,
+  https otherwise; MZ-header check rejects error pages) → sha256 verify →
+  preflight target-dir writability → spawn detached child
+  (`OpenBorders.exe --rollover <staged> <target> <pid>`) → answer → exit
+  after 900 ms. The child: waits for the old pid to exit (bounded, then
+  force-kill), backs the old exe up as `.prev` (one generation), copies the
+  staged build over the target, re-verifies the sha, relaunches, and keeps
+  the staged file for rollback. Log: `%TEMP%\OpenBorders-rollover.log`.
+- Gating: `update` is in the dry-run gated set on BOTH ends — the agent's
+  `AgentDryRun` and the brain's `live:true` must each allow it (double gate,
+  same as click/move). `stage_only` is still gated (it downloads).
+- Private-repo releases: the web download URL 404s without a browser
+  session; use the API asset URL
+  `https://api.github.com/repos/<owner>/<repo>/releases/assets/<assetId>`
+  with `token` (the method sends `Accept: application/octet-stream` + Bearer).
+- LAN distribution without any token: serve the exe from a trusted LAN host
+  (`http://<lan-ip>:<port>/OpenBorders.exe`) — plain http is allowed for
+  RFC1918 hosts by design, so a grid peer can pull builds from the main PC.
+- Rollback: `<target>.prev` (one generation) + the staged file in
+  `%TEMP%\OpenBorders-update\`.

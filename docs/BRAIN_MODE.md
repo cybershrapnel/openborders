@@ -121,3 +121,23 @@ and ignores it — no crash, no misrouting (it just never shares back).
 New packet type 21 (append-only, golden rule #1). No ProtocolVersion bump:
 the change is additive; old peers interoperate (they ignore AgentCred and
 simply don't send shares).
+
+## Rollover from the brain (v2.5)
+
+The brain can update any machine on the grid (including its own) with one
+call. `update` is in the gated set, so `live:true` is required, and the
+target's own Live-control gate is a second lock:
+
+    act {machine: <id|"self">, method: "update",
+         args: {url, sha256, confirm: true, token?}, live: true}
+
+The answer arrives before the target exits (`rollover_scheduled`, child pid,
+staged path, sha256). After the target relaunches, the mesh re-links and —
+if the target opted in to sharing — credentials are re-shared automatically;
+the machine reappears in `machines` on its own. Updating the brain's own
+machine (`"self"`) takes the brain down with the app: the operator
+reconnects to the new instance (that is expected, not a failure).
+
+Distribution without GitHub tokens on the fleet: the main PC serves the new
+exe over plain http on the LAN (allowed for RFC1918 hosts), and peers pull
+from it — no bearer token ever reaches a peer.
