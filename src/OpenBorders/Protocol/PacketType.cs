@@ -41,6 +41,13 @@ public enum PacketType : ushort
                             //   id (0 = unlock); Src = issuer. While locked, every
                             //   edge/chain handoff is suspended and all input
                             //   routes to the target (Session.ApplyFocusLock).
+    AgentCred = 21,         // v2.4: agent-endpoint credential share (brain mode).
+                            //   Payload = [u32 agentPort][u16 tokenLen][token UTF-8].
+                            //   Sent over the encrypted mesh link on link-up when
+                            //   AgentShareWithGrid is on, so the grid's brain can
+                            //   route calls to this machine's agent endpoint.
+                            //   In-memory only; dropped on link loss. Old peers
+                            //   parse unknown types as empty payloads and ignore.
 }
 
 public static class MachineIds

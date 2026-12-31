@@ -79,11 +79,17 @@ public sealed class Session : IInputSink
     private readonly Dictionary<uint, List<MonitorRect>> _peerTopology = new(); // peer id -> their published layout
     private ScreenServer? _screenServer; // virtual-screens sideband (grid port + 102)
     private AgentServer? _agentServer; // agent-mode control endpoint (Setup "Agent mode" toggle)
+    private BrainServer? _brainServer; // brain mode (freefall variant): grid orchestrator (Setup "Brain" card)
+
+    // ---- brain mode (v2.4): peer agent credentials shared over the mesh ----
+    internal sealed record PeerCred(string Name, string Ip, int Port, string Token);
+    internal readonly System.Collections.Concurrent.ConcurrentDictionary<uint, PeerCred> _peerCreds = new();
 
     /// <summary>The sideband server — null until Start(). TrayApp hooks its
     /// StatusMessage for file-drop tray balloons.</summary>
     public ScreenServer? ScreenServer => _screenServer;
     public AgentServer? Agent => _agentServer;
+    public BrainServer? Brain => _brainServer;
 
     // ---- movement tracking ----
     private int _lastForwardX = -1, _lastForwardY = -1;   // driven-mode delta base
@@ -150,6 +156,18 @@ public sealed class Session : IInputSink
             catch (Exception ex) { Log($"agent server failed to start: {ex.Message}"); _agentServer = null; }
         }
 
+        // Brain mode (freefall variant): the grid orchestrator. Same lifecycle
+        // as the agent endpoint; fails closed on an empty token (Start refuses).
+        // Config saves tear the session down and rebuild it, and every re-link
+        // re-sends AgentCred shares, so peers appear in the brain automatically.
+        if (_cfg.BrainModeEnabled)
+        {
+            _brainServer = new BrainServer(_cfg, this);
+            _brainServer.StatusMessage += msg => Log(msg);
+            try { _brainServer.Start(); }
+            catch (Exception ex) { Log($"brain server failed to start: {ex.Message}"); _brainServer = null; }
+        }
+
         if (installInputHooks)
             InputHooks.Install(this);
 
@@ -176,6 +194,9 @@ public sealed class Session : IInputSink
         _screenServer = null;
         try { _agentServer?.Dispose(); } catch { }
         _agentServer = null;
+        try { _brainServer?.Dispose(); } catch { }
+        _brainServer = null;
+        _peerCreds.Clear();
     }
 
     /// <summary>A viewer asked this machine to raise Ctrl+Alt+Del. SendSAS is
@@ -411,6 +432,7 @@ public sealed class Session : IInputSink
             case PacketType.KeyRotation: HandleKeyRotation(p); break;
             case PacketType.KeyAck: Log($"machine {p.Src} confirmed the new security key"); break;
             case PacketType.FocusLock: HandleFocusLock(p); break;
+            case PacketType.AgentCred: HandleAgentCred(p); break;
             case PacketType.Bye:
                 // Peer going away: if it was driving me, take back control.
                 lock (_stateLock)
@@ -628,9 +650,14 @@ public sealed class Session : IInputSink
                 // v2: publish my monitor layout so the peer can land focus on
                 // the RIGHT monitor (per-monitor handoff, not "one big screen").
                 SendTopologyTo(peerId);
+                // v2.4: re-share agent credentials so a peer's brain can route
+                // to us (no-op unless AgentShareWithGrid is on).
+                ShareAgentCredTo(peerId);
             }
             else
             {
+                // Credential shares are link-scoped: drop them when the link drops.
+                _peerCreds.TryRemove(peerId, out _);
                 if (_controlledBy == peerId)
                 {
                     _controlledBy = 0;
@@ -655,6 +682,54 @@ public sealed class Session : IInputSink
                 StatusChanged?.Invoke();
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Brain mode (v2.4): agent-credential shares over the mesh link
+    // ------------------------------------------------------------------
+
+    /// <summary>Send this machine's agent endpoint credentials (port + token)
+    /// to a peer over the encrypted mesh link so the peer's brain can route
+    /// calls to us. Opt-in (AgentShareWithGrid); in-memory on the receiving
+    /// side; re-sent on every link-up. Never logged raw.</summary>
+    internal void ShareAgentCredTo(uint peerId)
+    {
+        if (!_cfg.AgentModeEnabled || !_cfg.AgentShareWithGrid) return;
+        if (string.IsNullOrEmpty(_cfg.AgentToken) || _cfg.AgentPort <= 0) return;
+        try
+        {
+            Packet p = Packet.Create(PacketType.AgentCred, _cfg.MachineId, peerId);
+            p.PData = _cfg.AgentPort;
+            p.CredBytes = System.Text.Encoding.UTF8.GetBytes(_cfg.AgentToken);
+            _mesh?.SendTo(peerId, p);
+            Log($"shared agent credentials with machine {peerId} (brain control)");
+        }
+        catch (Exception ex) { Log($"agent-cred share failed: {ex.Message}"); }
+    }
+
+    /// <summary>Received an AgentCred share: store the peer's agent endpoint
+    /// (ip + name from the mesh link, port + token from the packet) so the
+    /// brain can route to it. Token never logged.</summary>
+    private void HandleAgentCred(Packet p)
+    {
+        if (p.CredBytes == null || p.CredBytes.Length == 0 || p.PData <= 0) return;
+        string token = System.Text.Encoding.UTF8.GetString(p.CredBytes);
+        if (string.IsNullOrEmpty(token)) return;
+        string ip = "127.0.0.1";
+        string name = "";
+        var link = _mesh?.GetLink(p.Src);
+        if (link != null)
+        {
+            name = link.PeerName ?? "";
+            string? ep = link.RemoteEndpoint;
+            int colon = ep == null ? -1 : ep.LastIndexOf(':');
+            if (ep != null && colon > 0) ip = ep[..colon];
+            // IPv4-mapped IPv6 literal ("[::ffff:127.0.0.1]") -> plain IPv4.
+            if (ip.Length > 13 && ip.StartsWith("[::ffff:") && ip.EndsWith("]"))
+                ip = ip.Substring(8, ip.Length - 9);
+        }
+        _peerCreds[p.Src] = new PeerCred(name, ip, p.PData, token);
+        Log($"machine {p.Src}" + (name.Length > 0 ? $" ({name})" : "") + " shared agent credentials (brain can route to it)");
     }
 
     // ------------------------------------------------------------------

@@ -1773,6 +1773,232 @@ public static class SelfTest
                 foreach (string s in step25) Console.WriteLine("      - " + s);
                 failures.AddRange(step25.Select(s => "step25: " + s));
             }
+
+            // ---- step26: brain mode (freefall variant) — AgentCred wire
+            // round-trip, credential share over the live mesh pair, and the
+            // brain endpoint: auth, dry-run default, routing to a peer agent
+            // (double-gated by the peer's own dry-run), batch planning + early
+            // stop, release, finish, fail-closed, audit hygiene.
+            {
+                List<string> step26 = new();
+                string brainTok = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                string wrongTok = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                string shareTok = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                string routeTok = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                string brainAudit = System.IO.Path.Combine(
+                    System.IO.Path.GetTempPath(), "ob-brain-audit26-" + Guid.NewGuid().ToString("N") + ".log");
+                string peerAudit = System.IO.Path.Combine(
+                    System.IO.Path.GetTempPath(), "ob-agent-audit26-" + Guid.NewGuid().ToString("N") + ".log");
+                BrainServer? brain = null;
+                BrainServer? brainNoToken = null;
+                AgentServer? peerAgent = null;
+                try
+                {
+                    // A. AgentCred wire round-trip (golden rule #1: a new packet
+                    // type must serialize -> parse identically).
+                    Packet cred = Packet.Create(PacketType.AgentCred, 2, 1);
+                    cred.PData = 15411;
+                    cred.CredBytes = System.Text.Encoding.UTF8.GetBytes(shareTok);
+                    Packet back = Packet.Parse(cred.Serialize());
+                    byte[]? gotBytes = back.CredBytes;
+                    if (back.Type != PacketType.AgentCred || back.PData != 15411 || gotBytes == null
+                        || System.Text.Encoding.UTF8.GetString(gotBytes) != shareTok)
+                        step26.Add("AgentCred wire round-trip failed");
+
+                    // B. Credential share over the LIVE mesh pair: sb opts in
+                    // and shares to sa; sa resolves the peer ip from its mesh
+                    // link and stores the cred for its brain.
+                    cfgB.AgentModeEnabled = true;
+                    cfgB.AgentPort = 15411;
+                    cfgB.AgentToken = shareTok;
+                    cfgB.AgentShareWithGrid = true;
+                    sb.ShareAgentCredTo(1);
+                    if (!PumpUntil(() => sa._peerCreds.ContainsKey(2), 8_000))
+                        step26.Add("AgentCred share never reached the peer session");
+                    else
+                    {
+                        Session.PeerCred c = sa._peerCreds[2];
+                        if (c.Port != 15411 || c.Token != shareTok)
+                            step26.Add("shared cred wrong: port=" + c.Port);
+                        if (!c.Ip.StartsWith("127."))
+                            step26.Add("shared cred ip not from the mesh link: " + c.Ip);
+                    }
+
+                    // C. Brain endpoint + a real peer AgentServer (dry-run ON,
+                    // so live-routed input is double-gated and nothing injects).
+                    peerAgent = new AgentServer(new AppConfig
+                    {
+                        MachineId = 26,
+                        MachineName = "SELFTEST-PEER26",
+                        Port = 15496,
+                        Key = Guid.NewGuid().ToString("N"),
+                        AgentModeEnabled = true,
+                        AgentPort = 0,
+                        AgentToken = routeTok,
+                        AgentDryRun = true,
+                        SavePathOverride = TestConfigPath("cfg-26"),
+                    })
+                    { AuditPathOverride = peerAudit };
+                    peerAgent.Start();
+                    int peerPort = peerAgent.ListenPort;
+                    if (peerPort <= 0) step26.Add("peer agent did not pick a listen port");
+
+                    AppConfig brainCfg = new()
+                    {
+                        MachineId = 77,
+                        MachineName = "SELFTEST-BRAIN",
+                        Port = 15498,
+                        Key = Guid.NewGuid().ToString("N"),
+                        BrainModeEnabled = true,
+                        BrainPort = 0,
+                        BrainToken = brainTok,
+                        BrainBind = "127.0.0.1",
+                        SavePathOverride = TestConfigPath("cfg-77"),
+                    };
+                    brain = new BrainServer(brainCfg) { AuditPathOverride = brainAudit };
+                    brain.Start();
+                    int bPort = brain.ListenPort;
+                    if (bPort <= 0) step26.Add("brain did not pick a listen port");
+                    else
+                    {
+                        brain.SetPeerAgent(26, "SELFTEST-PEER26", "127.0.0.1", peerPort, routeTok);
+
+                        // 1. wrong token: auth refused, no call answer.
+                        (string a1, string c1) = AgentAuthedCall(bPort, wrongTok,
+                            "{\"id\":1,\"method\":\"ping\"}");
+                        if (!a1.Contains("auth failed") || c1.Length > 0)
+                            step26.Add("wrong-token auth not refused: " + a1.Substring(0, Math.Min(120, a1.Length)));
+
+                        // 2. ping + status + machines.
+                        (_, string p1) = AgentAuthedCall(bPort, brainTok, "{\"id\":2,\"method\":\"ping\"}");
+                        if (!p1.Contains("\"pong\":true") || !p1.Contains("freefall-mesh"))
+                            step26.Add("ping wrong: " + p1.Substring(0, Math.Min(160, p1.Length)));
+                        (_, string s1) = AgentAuthedCall(bPort, brainTok, "{\"id\":3,\"method\":\"status\"}");
+                        if (!s1.Contains("\"dry_run_default\":true") || !s1.Contains("self_agent"))
+                            step26.Add("status wrong: " + s1.Substring(0, Math.Min(160, s1.Length)));
+                        (_, string m1) = AgentAuthedCall(bPort, brainTok, "{\"id\":4,\"method\":\"machines\"}");
+                        if (!m1.Contains("SELFTEST-PEER26") || !m1.Contains("\"agent_ready\":false"))
+                            step26.Add("machines wrong: " + m1.Substring(0, Math.Min(200, m1.Length)));
+
+                        // 3. dry-run default: a gated action is planned, never routed.
+                        (_, string d1) = AgentAuthedCall(bPort, brainTok,
+                            "{\"id\":5,\"method\":\"act\",\"args\":{\"machine\":26,\"method\":\"click\",\"args\":{\"x\":3,\"y\":4}}}");
+                        if (!d1.Contains("\"dry_run\":true") || !d1.Contains("\"machine\":26"))
+                            step26.Add("dry act not planned: " + d1.Substring(0, Math.Min(200, d1.Length)));
+                        if (System.IO.File.Exists(peerAudit))
+                            step26.Add("dry act routed anyway (peer audit exists)");
+
+                        // 4. non-gated route (shell echo) executes through the brain,
+                        // addressed BY NAME this time.
+                        (_, string r1) = AgentAuthedCall(bPort, brainTok,
+                            "{\"id\":6,\"method\":\"act\",\"args\":{\"machine\":\"SELFTEST-PEER26\",\"method\":\"shell\",\"args\":{\"command\":\"echo brain26ok\",\"shell_type\":\"cmd\"}}}");
+                        if (!r1.Contains("\"routed\":true") || !r1.Contains("brain26ok"))
+                            step26.Add("shell route failed: " + r1.Substring(0, Math.Min(240, r1.Length)));
+
+                        // 5. live-routed gated action is DOUBLE-gated: brain live
+                        // + peer AgentDryRun -> the peer plans it, nothing injects.
+                        (_, string r2) = AgentAuthedCall(bPort, brainTok,
+                            "{\"id\":7,\"method\":\"act\",\"args\":{\"machine\":26,\"method\":\"click\",\"args\":{\"x\":9,\"y\":9},\"live\":true}}");
+                        if (!r2.Contains("\"routed\":true") || !r2.Contains("\"dry_run\":true"))
+                            step26.Add("live click not double-gated: " + r2.Substring(0, Math.Min(240, r2.Length)));
+
+                        // 6. unknown machine refused.
+                        (_, string r3) = AgentAuthedCall(bPort, brainTok,
+                            "{\"id\":8,\"method\":\"act\",\"args\":{\"machine\":999,\"method\":\"ping\"}}");
+                        if (!r3.Contains("not a known peer"))
+                            step26.Add("unknown machine not refused: " + r3.Substring(0, Math.Min(160, r3.Length)));
+
+                        // 7. dry batch: fully planned, nothing routed (peer audit
+                        // must not grow).
+                        int peerLinesBefore = System.IO.File.Exists(peerAudit)
+                            ? System.IO.File.ReadAllLines(peerAudit).Length : 0;
+                        (_, string b2) = AgentAuthedCall(bPort, brainTok,
+                            "{\"id\":9,\"method\":\"act_batch\",\"args\":{\"rationale\":\"probe\",\"steps\":[{\"machine\":26,\"method\":\"click\",\"args\":{\"x\":1,\"y\":1}},{\"machine\":26,\"method\":\"shell\",\"args\":{\"command\":\"echo never\",\"shell_type\":\"cmd\"}}]}}");
+                        if (!b2.Contains("\"dry_run\":true") || !b2.Contains("\"planned\":2") || !b2.Contains("\"gated\":true"))
+                            step26.Add("dry batch wrong: " + b2.Substring(0, Math.Min(240, b2.Length)));
+                        int peerLinesAfter = System.IO.File.Exists(peerAudit)
+                            ? System.IO.File.ReadAllLines(peerAudit).Length : 0;
+                        if (peerLinesAfter != peerLinesBefore)
+                            step26.Add("dry batch routed anyway (peer audit grew)");
+
+                        // 8. live batch: ordered execution; early stop on failure.
+                        (_, string b3) = AgentAuthedCall(bPort, brainTok,
+                            "{\"id\":10,\"method\":\"act_batch\",\"args\":{\"live\":true,\"steps\":[{\"machine\":26,\"method\":\"shell\",\"args\":{\"command\":\"echo batchA\",\"shell_type\":\"cmd\"}},{\"machine\":26,\"method\":\"shell\",\"args\":{\"command\":\"echo batchB\",\"shell_type\":\"cmd\"}}]}}");
+                        if (!b3.Contains("\"executed\":2") || !b3.Contains("batchA") || !b3.Contains("batchB"))
+                            step26.Add("live batch wrong: " + b3.Substring(0, Math.Min(240, b3.Length)));
+                        (_, string b4) = AgentAuthedCall(bPort, brainTok,
+                            "{\"id\":11,\"method\":\"act_batch\",\"args\":{\"live\":true,\"steps\":[{\"machine\":26,\"method\":\"no_such_method\",\"args\":{}},{\"machine\":26,\"method\":\"shell\",\"args\":{\"command\":\"echo batchC\",\"shell_type\":\"cmd\"}}]}}");
+                        if (!b4.Contains("\"executed\":1") || !b4.Contains("stop_note") || b4.Contains("batchC"))
+                            step26.Add("batch early stop wrong: " + b4.Substring(0, Math.Min(240, b4.Length)));
+
+                        // 9. batch cap (freefall act_batch parity).
+                        string nine = string.Join(",", Enumerable.Range(0, 9)
+                            .Select(_ => "{\"machine\":26,\"method\":\"shell\",\"args\":{\"command\":\"echo x\",\"shell_type\":\"cmd\"}}"));
+                        (_, string b5) = AgentAuthedCall(bPort, brainTok,
+                            "{\"id\":12,\"method\":\"act_batch\",\"args\":{\"steps\":[" + nine + "]}}");
+                        if (!b5.Contains("max 8"))
+                            step26.Add("9-step batch not refused: " + b5.Substring(0, Math.Min(160, b5.Length)));
+
+                        // 10. release: panic brake routes and reports.
+                        (_, string rel) = AgentAuthedCall(bPort, brainTok,
+                            "{\"id\":13,\"method\":\"release\",\"args\":{\"machine\":26}}");
+                        if (!rel.Contains("\"released\":true"))
+                            step26.Add("release failed: " + rel.Substring(0, Math.Min(200, rel.Length)));
+
+                        // 11. finish: session summary with counters.
+                        (_, string fin) = AgentAuthedCall(bPort, brainTok, "{\"id\":14,\"method\":\"finish\"}");
+                        if (!fin.Contains("\"summary\"") || !fin.Contains("\"actions\"") || !fin.Contains("\"dry_planned\""))
+                            step26.Add("finish wrong: " + fin.Substring(0, Math.Min(200, fin.Length)));
+
+                        // 12. audit hygiene: routes logged on both ends, tokens
+                        // never present raw anywhere.
+                        if (!System.IO.File.Exists(brainAudit)) step26.Add("brain audit log was not created");
+                        else
+                        {
+                            string ba = System.IO.File.ReadAllText(brainAudit);
+                            if (!ba.Contains("route[26].shell")) step26.Add("brain audit missing route entry");
+                            if (ba.Contains(brainTok) || ba.Contains(routeTok)) step26.Add("brain audit LEAKED a token");
+                        }
+                        if (!System.IO.File.Exists(peerAudit)) step26.Add("peer audit log was not created");
+                        else
+                        {
+                            string pa = System.IO.File.ReadAllText(peerAudit);
+                            if (!pa.Contains("shell")) step26.Add("peer audit missing shell entry");
+                            if (pa.Contains(routeTok) || pa.Contains(brainTok)) step26.Add("peer audit LEAKED a token");
+                        }
+                    }
+
+                    // 13. fail closed: an empty brain token refuses to start.
+                    brainNoToken = new BrainServer(new AppConfig
+                    {
+                        MachineId = 78,
+                        MachineName = "SELFTEST-BRAIN-NOTOKEN",
+                        Port = 15499,
+                        Key = Guid.NewGuid().ToString("N"),
+                        BrainModeEnabled = true,
+                        BrainPort = 0,
+                        BrainToken = "",
+                        SavePathOverride = TestConfigPath("cfg-78"),
+                    })
+                    { AuditPathOverride = System.IO.Path.Combine(
+                        System.IO.Path.GetTempPath(), "ob-brain-audit26b-" + Guid.NewGuid().ToString("N") + ".log") };
+                    brainNoToken.Start();
+                    if (brainNoToken.Running) step26.Add("brain started with an EMPTY token (not fail-closed)");
+                }
+                catch (Exception ex) { step26.Add("exception: " + ex.Message); }
+                finally
+                {
+                    brain?.Dispose();
+                    brainNoToken?.Dispose();
+                    peerAgent?.Dispose();
+                    foreach (string ap in new[] { brainAudit, peerAudit })
+                        try { if (System.IO.File.Exists(ap)) System.IO.File.Delete(ap); } catch { }
+                }
+                Console.WriteLine((step26.Count == 0 ? "PASS" : "FAIL")
+                    + "  step26: brain mode (freefall variant — AgentCred round-trip + mesh share, dry-run default, routed shell, double-gated input, batch planning/early stop, release, finish, fail-closed, audit hygiene)");
+                foreach (string s in step26) Console.WriteLine("      - " + s);
+                failures.AddRange(step26.Select(s => "step26: " + s));
+            }
         }
         catch (Exception ex)
         {

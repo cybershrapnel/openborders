@@ -113,6 +113,23 @@ public sealed class AppConfig
     /// agent methods (click/move/scroll/type/key/drag/mouse_*/open) are
     /// planned + audit-logged but never injected while true.</summary>
     public bool AgentDryRun { get; set; } = true;
+    /// <summary>Brain mode (freefall variant): this PC hosts the grid
+    /// orchestrator - the operator talks to the brain, the brain routes
+    /// actions to peer machines' agent endpoints (docs/BRAIN_MODE.md).
+    /// OFF by default; loopback bind by default; every call audit-logged.</summary>
+    public bool BrainModeEnabled { get; set; } = false;
+    /// <summary>Brain endpoint TCP port. 0 = ephemeral (tests only).</summary>
+    public int BrainPort { get; set; } = 15412;
+    /// <summary>Shared token for brain auth. Generated on first enable in Setup.
+    /// Empty = the endpoint fails closed and refuses to start.</summary>
+    public string BrainToken { get; set; } = "";
+    /// <summary>Brain bind address. Default loopback - the brain can drive the
+    /// whole grid, so LAN exposure (a specific local IP) must be deliberate.</summary>
+    public string BrainBind { get; set; } = "127.0.0.1";
+    /// <summary>Share this machine's agent token with grid peers over the
+    /// encrypted mesh link (on link-up) so a peer's brain can route to our
+    /// agent endpoint. OFF by default - explicit opt-in per machine.</summary>
+    public bool AgentShareWithGrid { get; set; } = false;
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 

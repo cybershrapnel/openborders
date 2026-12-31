@@ -117,6 +117,7 @@ Values are wire-stable: **never renumber; append new ones at the end.**
 | 18 | `KeyRotation` | giver→peer | `KeyBytes` = u32 LE length + UTF-8 new key (§9) |
 | 19 | `KeyAck` | peer→giver | — (no payload) |
 | 20 | `FocusLock` | broadcast | PData=target machine id (0=unlock), Src=issuer — pins grid-wide input focus; handoffs + directed requests are ignored until unlocked (v2.1) |
+| 21 | `AgentCred` | unicast | [u32 agentPort LE][u16 tokenLen LE][token UTF-8] — agent-endpoint credential share for brain mode (v2.4, docs/BRAIN_MODE.md): sent on link-up when AgentShareWithGrid is on; receiver stores ip:port+token in memory for its brain; dropped on link loss; pre-2.4 peers ignore it |
 
 `ErrorCodes`: `1=BadKey`, `2=VersionMismatch`, `3=IdConflict`, `4=Busy`.
 `ClipboardFormats`: `1=Text` (UTF-16LE), `2=Image` (PNG).

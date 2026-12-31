@@ -44,7 +44,7 @@ public sealed class SetupForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(560, 1476);
+        ClientSize = new Size(560, 1690);
         AutoScroll = true; // short working area => scroll instead of hiding buttons
 
         BuildUi(cfg);
@@ -434,7 +434,7 @@ public sealed class SetupForm : Form
         // ---- card 6: agent mode (debug) — token-auth control endpoint ----
         Panel card5 = Theme.CardPanel();
         card5.Location = new Point(24, 1188);
-        card5.Size = new Size(512, 178);
+        card5.Size = new Size(512, 206);
         Controls.Add(card5);
 
         card5.Controls.Add(Theme.SectionTitle("Agent mode (debug)"));
@@ -505,13 +505,95 @@ public sealed class SetupForm : Form
         };
         card5.Controls.Add(_chkAgentLive);
 
+        _chkAgentShare = new CheckBox
+        {
+            Text = "Share my agent token with grid peers (a peer's brain can then drive this PC)",
+            ForeColor = Theme.Fg,
+            BackColor = Theme.Card,
+            Font = new Font("Segoe UI", 9f),
+            AutoSize = true,
+            Location = new Point(16, 148),
+            Checked = cfg.AgentShareWithGrid,
+            UseMnemonic = false,
+        };
+        card5.Controls.Add(_chkAgentShare);
+
         _lblAgentStatus = Theme.HintLabel(
             cfg.AgentModeEnabled
                 ? "Endpoint starts with the session after Save. Audit log: agent-audit.log beside config.json."
                 : "Off. Enabling exposes screen/input/shell control on the LAN to token holders - keep the token secret.");
-        _lblAgentStatus.Location = new Point(16, 148);
+        _lblAgentStatus.Location = new Point(16, 176);
         _lblAgentStatus.Size = new Size(480, 20);
         card5.Controls.Add(_lblAgentStatus);
+
+        // ---- card 7: brain mode (freefall variant) — grid orchestrator ----
+        Panel card6 = Theme.CardPanel();
+        card6.Location = new Point(24, 1406);
+        card6.Size = new Size(512, 178);
+        Controls.Add(card6);
+
+        card6.Controls.Add(Theme.SectionTitle("Brain (freefall variant)"));
+        ((Label)card6.Controls[0]).Location = new Point(16, 12);
+
+        _chkBrain = new CheckBox
+        {
+            Text = "Host the grid brain on this PC (operator -> brain -> peer agents)",
+            ForeColor = Theme.Fg,
+            BackColor = Theme.Card,
+            Font = new Font("Segoe UI", 9f),
+            AutoSize = true,
+            Location = new Point(16, 40),
+            Checked = cfg.BrainModeEnabled,
+            UseMnemonic = false,
+        };
+        card6.Controls.Add(_chkBrain);
+
+        card6.Controls.Add(Theme.FieldLabel("Token"));
+        ((Label)card6.Controls[2]).Location = new Point(16, 66);
+        _txtBrainToken = new TextBox
+        {
+            Location = new Point(70, 63),
+            Size = new Size(330, 23),
+            Text = cfg.BrainToken,
+            Font = new Font("Consolas", 8.5f),
+        };
+        card6.Controls.Add(_txtBrainToken);
+        Button btnNewBrainToken = Theme.FlatButton("New");
+        btnNewBrainToken.Location = new Point(408, 62);
+        btnNewBrainToken.Size = new Size(60, 25);
+        btnNewBrainToken.Click += (_, _) =>
+            _txtBrainToken.Text = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+        card6.Controls.Add(btnNewBrainToken);
+
+        card6.Controls.Add(Theme.FieldLabel("Port"));
+        ((Label)card6.Controls[5]).Location = new Point(16, 96);
+        _numBrainPort = new NumericUpDown
+        {
+            Location = new Point(70, 93),
+            Size = new Size(90, 23),
+            Minimum = 1,
+            Maximum = 65535,
+            Value = Math.Clamp(cfg.BrainPort <= 0 ? 15412 : cfg.BrainPort, 1, 65535),
+        };
+        card6.Controls.Add(_numBrainPort);
+
+        card6.Controls.Add(Theme.FieldLabel("Bind IP"));
+        ((Label)card6.Controls[7]).Location = new Point(180, 96);
+        _txtBrainBind = new TextBox
+        {
+            Location = new Point(300, 93),
+            Size = new Size(168, 23),
+            Text = cfg.BrainBind,
+        };
+        card6.Controls.Add(_txtBrainBind);
+
+        _lblBrainStatus = Theme.HintLabel(
+            "Loopback bind by default - the brain can drive the whole grid, so LAN exposure is deliberate. " +
+            "Dry-run default: gated actions are planned, not routed, unless the call sets live:true. " +
+            "Audit log: brain-audit.log beside config.json.");
+        _lblBrainStatus.Location = new Point(16, 124);
+        _lblBrainStatus.Size = new Size(480, 44);
+        card6.Controls.Add(_lblBrainStatus);
 
         // ---- error + action buttons ----
         _lblError = new Label
@@ -519,20 +601,20 @@ public sealed class SetupForm : Form
             AutoSize = true,
             ForeColor = Theme.RedSoft,
             Font = new Font("Segoe UI", 8.5f),
-            Location = new Point(24, 1380),
+            Location = new Point(24, 1598),
             MaximumSize = new Size(512, 0),
             UseMnemonic = false,
         };
         Controls.Add(_lblError);
 
         Button btnCancel = Theme.FlatButton("Run in tray");
-        btnCancel.Location = new Point(272, 1424);
+        btnCancel.Location = new Point(272, 1642);
         btnCancel.Size = new Size(120, 34);
         btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
 
         Button btnSave = Theme.AccentButton("Save && connect");
-        btnSave.Location = new Point(400, 1424);
+        btnSave.Location = new Point(400, 1642);
         btnSave.Size = new Size(136, 34);
         btnSave.Click += (_, _) => TrySave();
         Controls.Add(btnSave);
@@ -665,7 +747,13 @@ public sealed class SetupForm : Form
     TextBox _txtAgentBind = null!;
     NumericUpDown _numAgentPort = null!;
     CheckBox _chkAgentLive = null!;
+    CheckBox _chkAgentShare = null!;
     Label _lblAgentStatus = null!;
+    CheckBox _chkBrain = null!;
+    TextBox _txtBrainToken = null!;
+    TextBox _txtBrainBind = null!;
+    NumericUpDown _numBrainPort = null!;
+    Label _lblBrainStatus = null!;
 
     /// <summary>One-shot probe: how many MttVDD export instances are live
     /// (shown on the virtual-monitors card).</summary>
@@ -694,6 +782,11 @@ public sealed class SetupForm : Form
         string agentToken = _txtAgentToken.Text.Trim();
         if (_chkAgent.Checked && agentToken.Length == 0)
             agentToken = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+        // Brain token: generate on first enable (BrainServer fails closed on an
+        // empty token and refuses to start).
+        string brainToken = _txtBrainToken.Text.Trim();
+        if (_chkBrain.Checked && brainToken.Length == 0)
+            brainToken = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
         AppConfig candidate = new()
         {
             MachineId = (uint)_numId.Value,
@@ -709,6 +802,11 @@ public sealed class SetupForm : Form
             AgentToken = agentToken,
             AgentBind = string.IsNullOrWhiteSpace(_txtAgentBind.Text) ? null : _txtAgentBind.Text.Trim(),
             AgentDryRun = !_chkAgentLive.Checked,
+            AgentShareWithGrid = _chkAgentShare.Checked,
+            BrainModeEnabled = _chkBrain.Checked,
+            BrainPort = (int)_numBrainPort.Value,
+            BrainToken = brainToken,
+            BrainBind = string.IsNullOrWhiteSpace(_txtBrainBind.Text) ? "127.0.0.1" : _txtBrainBind.Text.Trim(),
             FileDropDir = string.IsNullOrWhiteSpace(_txtDropDir.Text) ? null : _txtDropDir.Text.Trim(),
             FirstRun = false,
         };

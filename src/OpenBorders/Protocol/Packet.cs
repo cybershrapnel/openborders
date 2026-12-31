@@ -59,6 +59,7 @@ public sealed class Packet
     public uint ErrorCode;       // Error
     public byte[]? TopoBlob;     // Topology: encoded monitor layout (see MonitorTopology)
     public byte[]? KeyBytes;     // KeyRotation: UTF-8 security key
+    public byte[]? CredBytes;    // AgentCred: UTF-8 agent token (brain mode, v2.4)
 
     public static Packet Create(PacketType type, uint src, uint des) => new()
     {
@@ -213,6 +214,17 @@ public sealed class Packet
                 BinaryPrimitives.WriteUInt32LittleEndian(b, unchecked((uint)PData));
                 return b;
             }
+            case PacketType.AgentCred:
+            {
+                // v2.4: [u32 agentPort][u16 tokenLen][token utf8] — brain mode.
+                byte[] tok = CredBytes ?? Array.Empty<byte>();
+                int tlen = Math.Min(tok.Length, ushort.MaxValue);
+                byte[] b = new byte[6 + tlen];
+                BinaryPrimitives.WriteUInt32LittleEndian(b, unchecked((uint)PData));
+                BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(4), (ushort)tlen);
+                tok.AsSpan(0, tlen).CopyTo(b.AsSpan(6));
+                return b;
+            }
             default:
                 return Array.Empty<byte>(); // Bye, KeyAck and unknown: no payload
         }
@@ -310,6 +322,15 @@ public sealed class Packet
             case PacketType.FocusLock when payload.Length >= 4:
                 p.PData = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload[..4]);
                 break;
+            case PacketType.AgentCred when payload.Length >= 6:
+            {
+                // v2.4: [u32 agentPort][u16 tokenLen][token utf8]
+                p.PData = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload[..4]);
+                int tlen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(4, 2));
+                if (tlen > 0 && payload.Length >= 6 + tlen)
+                    p.CredBytes = payload.Slice(6, tlen).ToArray();
+                break;
+            }
         }
         return p;
     }

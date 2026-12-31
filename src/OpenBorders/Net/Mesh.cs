@@ -207,6 +207,15 @@ public sealed class Mesh : IDisposable
             return _links.TryGetValue(peerMachineId, out PeerLink? l) && l != null && l.IsReady;
     }
 
+    /// <summary>Live link for a peer machine id, or null. Brain-mode credential
+    /// shares use RemoteEndpoint (ip:port) and PeerName; the Session uses it to
+    /// address a peer's agent endpoint.</summary>
+    public PeerLink? GetLink(uint peerMachineId)
+    {
+        lock (_lock)
+            return _links.TryGetValue(peerMachineId, out PeerLink? l) ? l : null;
+    }
+
     private void OnLinkReady(PeerLink link, bool inbound)
     {
         lock (_lock)
