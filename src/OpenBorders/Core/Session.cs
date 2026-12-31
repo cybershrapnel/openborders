@@ -109,6 +109,11 @@ public sealed class Session : IInputSink
     private int _lastLocalX = -1, _lastLocalY = -1;       // free-mode move tracking
     private NeighborSide _suppressSide = (NeighborSide)(-1); // hysteresis after landing
     private int _suppressAnchorX, _suppressAnchorY;
+    // v2.6.2 post-handoff reclaim guard: the push that carries focus to a
+    // neighbor continues into the parked cursor and reaches MY edge in the
+    // same direction; reclaiming there snaps focus straight back (oscillation).
+    private NeighborSide _reclaimGuardSide = (NeighborSide)(-1);
+    private long _reclaimGuardUntil; // UTC ms
 
     public event Action? StatusChanged;
     public event Action? SettingsToggleRequested;
@@ -333,6 +338,17 @@ public sealed class Session : IInputSink
             Native.RECT d = Native.GetVirtualDesktopBounds();
             bool atEdge = x <= d.left + 1 || x >= d.right - 1 || y <= d.top + 1 || y >= d.bottom - 1;
             if (!atEdge) return false;
+            // v2.6.2 reclaim guard: hold the physical-override reclaim off for
+            // 3 s on the side focus just exited, so the same push that carried
+            // focus away ("cursor goes part way, then snaps home", in a loop)
+            // doesn't instantly re-reclaim. Any OTHER edge reclaims immediately.
+            NeighborSide edgeSide =
+                x >= d.right - 1 ? NeighborSide.Right :
+                x <= d.left + 1 ? NeighborSide.Left :
+                y >= d.bottom - 1 ? NeighborSide.Down :
+                NeighborSide.Up;
+            long nowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+            if (edgeSide == _reclaimGuardSide && nowMs < _reclaimGuardUntil) return false;
             TakeBackFocusLocked($"local mouse override: focus reclaimed at desktop edge ({x},{y})");
             // The reclaimed cursor sits ON the edge: arm hysteresis so the
             // re-armed Owner-mode edge detection doesn't instantly hand off.
@@ -564,6 +580,10 @@ public sealed class Session : IInputSink
             Native.RECT vd = Native.GetVirtualDesktopBounds();
             int normX = (int)((long)(landX - vd.left) * 65535 / Math.Max(1, vd.right - vd.left));
             int normY = (int)((long)(landY - vd.top) * 65535 / Math.Max(1, vd.bottom - vd.top));
+            // v2.6.2: a machine that parked earlier (Yield / relay park) still
+            // has its cursor HIDDEN — unpark before landing or focus arrives
+            // on an invisible cursor ("cursor gone / visible on two screens").
+            UnparkCursorLocked();
             Injector.MoveAbsolute(normX, normY);
             InjectedMouse?.Invoke(MouseEvents.Move | MouseEvents.Absolute, normX, normY);
             _lastLocalX = landX;
@@ -575,6 +595,15 @@ public sealed class Session : IInputSink
             // _controlledBy: the new owner would keep suppressing its own
             // input and forwarding it to the old driver (double-drive).
             _controlledBy = 0;
+            // v2.6.3 P1 (input mirroring): taking focus by grant ALSO ends my
+            // own pending grant — its ack is now stale. A stale ack used to
+            // pass the pending-target check and flip me straight back to
+            // driven, so two machines whose grants crossed ended up MUTUALLY
+            // driven: each forwarded its user's moves/clicks/keys to the
+            // other, each injected them unconditionally, and owner-took
+            // retargeting spread the soup across the whole swarm.
+            _pendingGrantTarget = 0;
+            _relayParking = false;
             _lastForwardX = -1; // re-seed delta base
 
             // Arm hysteresis so the landing edge doesn't instantly re-trigger.
@@ -937,36 +966,14 @@ public sealed class Session : IInputSink
         if (now - _lastHandoffMs < 250) return; // debounce
 
         Native.RECT d = Native.GetVirtualDesktopBounds();
-        NeighborSide? side = null;
-
-        // Prefer the direction of travel; fall back to any edge.
+        // v2.6.2: direction-aware edge resolution (pure helper, self-tested).
+        // The old direction-ignoring fallback granted an edge hit even while
+        // the cursor was moving AWAY from it — boundary jitter re-granted
+        // focus every few ms (grant storms / oscillation).
         int dx = lastX >= 0 ? x - lastX : 0;
         int dy = lastY >= 0 ? y - lastY : 0;
-        bool horizontal = Math.Abs(dx) >= Math.Abs(dy);
-
-        (NeighborSide s, bool hit)[] checks =
-        {
-            (NeighborSide.Right, x >= d.right - 1),
-            (NeighborSide.Left,  x <= d.left + 1),
-            (NeighborSide.Down,  y >= d.bottom - 1),
-            (NeighborSide.Up,    y <= d.top + 1),
-        };
-
-        if (horizontal)
-        {
-            if (dx >= 0 && checks[0].hit) side = NeighborSide.Right;
-            else if (dx < 0 && checks[1].hit) side = NeighborSide.Left;
-            else if (checks[0].hit) side = NeighborSide.Right;
-            else if (checks[1].hit) side = NeighborSide.Left;
-        }
-        else
-        {
-            if (dy >= 0 && checks[2].hit) side = NeighborSide.Down;
-            else if (dy < 0 && checks[3].hit) side = NeighborSide.Up;
-            else if (checks[2].hit) side = NeighborSide.Down;
-            else if (checks[3].hit) side = NeighborSide.Up;
-        }
-
+        NeighborSide? side = MonitorTopology.EdgeSideForTravel(
+            dx, dy, x >= d.right - 1, x <= d.left + 1, y >= d.bottom - 1, y <= d.top + 1);
         if (side == null) return;
         NeighborSide s = side.Value;
         if (s == _suppressSide) return; // hysteresis
@@ -1040,6 +1047,8 @@ public sealed class Session : IInputSink
         _suppressSide = s;
         _suppressAnchorX = x;
         _suppressAnchorY = y;
+        _reclaimGuardSide = s;
+        _reclaimGuardUntil = now + 3000;
 
         // If I'm currently driven by someone, they must stop (and park).
         if (_controlledBy != 0)
@@ -1060,6 +1069,14 @@ public sealed class Session : IInputSink
             if (_lockTarget != 0) return; // focus locked: chain handoffs suspended
             if (!Native.GetCursorPos(out Native.POINT pt)) return;
             Native.RECT d = Native.GetVirtualDesktopBounds();
+
+            // v2.6.2: the landing hysteresis must also clear when the INJECTED
+            // cursor moves inward — this is the only per-move path on a machine
+            // with no local user, and without it a landing suppress arms
+            // forever and the machine can never chain back (edge deadlock).
+            if (_suppressSide != (NeighborSide)(-1)
+                && (Math.Abs(pt.x - _suppressAnchorX) > 64 || Math.Abs(pt.y - _suppressAnchorY) > 64))
+                _suppressSide = (NeighborSide)(-1);
 
             NeighborSide? sideOpt = null;
             if (pt.x >= d.right - 1) sideOpt = NeighborSide.Right;
@@ -1118,6 +1135,8 @@ public sealed class Session : IInputSink
             _suppressSide = side;
             _suppressAnchorX = pt.x;
             _suppressAnchorY = pt.y;
+            _reclaimGuardSide = side;
+            _reclaimGuardUntil = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + 3000;
             _pendingGrantTarget = neighbor.MachineId;
             _relayParking = true; // on ack: park my (now stale) cursor
             SendFocusGrant(neighbor.MachineId, ratioX, ratioY, landMonitor);
@@ -1480,6 +1499,13 @@ public sealed class Session : IInputSink
         _cursorParked = true;
         _lastForwardX = -1;
         InputHooks.ParkCursor();
+        // v2.6.2: release buttons we were physically holding. A down that
+        // landed natively (Owner) whose up arrives AFTER we became Driven is
+        // forwarded instead of released locally — a stuck button that paints
+        // context menus / drags everywhere ("right-clicks at the edge"). The
+        // mirror case (remote down, local up) is covered by the Yield/reclaim
+        // ReleaseAll paths.
+        Injector.ReleaseAll();
     }
 
     private void UnparkCursorLocked()
@@ -1547,6 +1573,13 @@ public sealed class Session : IInputSink
             TryEdgeHandoff(x, y, x, y);
             return _pendingGrantTarget != 0;
         }
+    }
+
+    /// <summary>Self-test: expire the post-handoff reclaim guard early
+    /// (v2.6.2) so the guard's time-boxed nature can be asserted.</summary>
+    public void SelfTestExpireReclaimGuard()
+    {
+        lock (_stateLock) { _reclaimGuardUntil = 0; _reclaimGuardSide = (NeighborSide)(-1); }
     }
 
     /// <summary>Self-test: inject a synthetic relative mouse move as if the

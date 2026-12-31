@@ -1740,8 +1740,14 @@ public static class SelfTest
                     Native.RECT vd = Native.GetVirtualDesktopBounds();
                     int midX = (vd.left + vd.right) / 2, midY = (vd.top + vd.bottom) / 2;
                     if (sa.OnDrivenMouseMove(midX, midY)) step25.Add("mid-desktop move reclaimed focus (should not)");
-                    // ...but a move at the desktop edge does, exactly once.
-                    bool reclaimed = sa.OnDrivenMouseMove(vd.right - 1, midY);
+                    // ...v2.6.2: the edge focus just exited is reclaim-GUARDED
+                    // for 3 s - the same push that carried focus away must not
+                    // snap it straight back (the boundary oscillation).
+                    bool guarded = sa.OnDrivenMouseMove(vd.right - 1, midY);
+                    if (guarded) step25.Add("exit-side reclaim fired during the guard window (should not)");
+                    if (sa.ControlledBy != 2) step25.Add($"guard-window move changed focus state (driven={sa.ControlledBy}, expected 2)");
+                    // ...any OTHER edge still reclaims immediately.
+                    bool reclaimed = sa.OnDrivenMouseMove(midX, vd.bottom - 1);
                     if (!reclaimed) step25.Add("desktop-edge move did not reclaim focus");
                     if (!PumpUntil(() => sa.ControlledBy == 0 && !sa.IsCursorParked, 2_000)) step25.Add("A not free/unparked after reclaim");
                     if (sa.FocusMode != FocusMode.Owner) step25.Add($"focus mode after reclaim: {sa.FocusMode}, expected Owner");
@@ -1760,6 +1766,19 @@ public static class SelfTest
                         bool manual = sa.CheckStaleDriver();
                         bool freed = manual || PumpUntil(() => sa.ControlledBy == 0, 1_500);
                         if (!freed) step25.Add("stale driver (11 s silent) was not reclaimed");
+                    }
+
+                    // 5. v2.6.2: the guard is time-boxed - expire it and the
+                    // exit-side edge reclaims normally again.
+                    sa.SelfTestTriggerHandoff(NeighborSide.Right);
+                    driven = PumpUntil(() => sa.ControlledBy == 2, 5_000);
+                    if (!driven) step25.Add("third handoff failed (guard expiry setup)");
+                    else
+                    {
+                        sa.SelfTestExpireReclaimGuard();
+                        bool reclaimed2 = sa.OnDrivenMouseMove(vd.right - 1, midY);
+                        if (!reclaimed2) step25.Add("exit-side reclaim still blocked after guard expiry");
+                        if (!PumpUntil(() => sa.ControlledBy == 0, 2_000)) step25.Add("A not free after expired-guard reclaim");
                     }
                 }
                 catch (Exception ex) { step25.Add("exception: " + ex.Message); }
@@ -2415,6 +2434,91 @@ public static class SelfTest
                     + "  step30: void-edge fallback (half-plane nulls + nearest-connected selection + tie-break)");
                 foreach (string s in step30) Console.WriteLine("      - " + s);
                 failures.AddRange(step30.Select(s => "step30: " + s));
+            }
+
+            // ---- step31: direction-aware edge resolution (v2.6.2) - travel
+            // direction must match the edge; moving AWAY never fires; zero
+            // movement clamped at an edge keeps the legacy ambiguous fallback.
+            {
+                List<string> step31 = new();
+                try
+                {
+                    // moving toward -> fires
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(10, 0, true, false, false, false) != NeighborSide.Right)
+                        step31.Add("dx>0 at right edge must fire Right");
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(-10, 0, false, true, false, false) != NeighborSide.Left)
+                        step31.Add("dx<0 at left edge must fire Left");
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(0, 10, false, false, true, false) != NeighborSide.Down)
+                        step31.Add("dy>0 at bottom edge must fire Down");
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(0, -10, false, false, false, true) != NeighborSide.Up)
+                        step31.Add("dy<0 at top edge must fire Up");
+                    // moving AWAY -> must NOT fire (the v2.6.2 fix)
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(-10, 0, true, false, false, false) != null)
+                        step31.Add("dx<0 at right edge must NOT fire Right");
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(10, 0, false, true, false, false) != null)
+                        step31.Add("dx>0 at left edge must NOT fire Left");
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(0, -10, false, false, true, false) != null)
+                        step31.Add("dy<0 at bottom edge must NOT fire Down");
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(0, 10, false, false, false, true) != null)
+                        step31.Add("dy>0 at top edge must NOT fire Up");
+                    // clamped at edge (zero movement) -> ambiguous fallback kept
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(0, 0, false, true, false, false) != NeighborSide.Left)
+                        step31.Add("dx==0 at left edge must fire Left (clamped)");
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(0, 0, false, false, false, true) != null)
+                        step31.Add("zero travel at top edge: horizontal branch wins (matches legacy)");
+                    // diagonal: dominant axis decides
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(20, 5, true, false, false, false) != NeighborSide.Right)
+                        step31.Add("dominant-axis horizontal must fire Right");
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(5, 20, false, false, true, false) != NeighborSide.Down)
+                        step31.Add("dominant-axis vertical must fire Down");
+                    // no edge hit -> null
+                    if (OpenBorders.Input.MonitorTopology.EdgeSideForTravel(10, 0, false, false, false, false) != null)
+                        step31.Add("no edge hit must be null");
+                }
+                catch (Exception ex) { step31.Add("exception: " + ex.Message); }
+                Console.WriteLine((step31.Count == 0 ? "PASS" : "FAIL")
+                    + "  step31: direction-aware edge resolution (toward fires / away never / clamped fallback)");
+                foreach (string s in step31) Console.WriteLine("      - " + s);
+                failures.AddRange(step31.Select(s => "step31: " + s));
+            }
+
+            // ---- step32: P1 regression (v2.6.3) - the grant/ack race that
+            // produced MUTUALLY DRIVEN machines (every move/click/key mirrored
+            // across the swarm). Two crossed grants must never leave both
+            // sides driven, and the normal single handoff must keep working.
+            {
+                List<string> step32 = new();
+                try
+                {
+                    // baseline: both free
+                    if (sa.ControlledBy != 0) { sa.SelfTestTakeBack(); PumpUntil(() => sa.ControlledBy == 0, 3_000); }
+                    if (sb.ControlledBy != 0) { sb.SelfTestTakeBack(); PumpUntil(() => sb.ControlledBy == 0, 3_000); }
+
+                    // crossed grants: A offers focus right, B offers focus left, same instant
+                    bool t1 = sa.SelfTestTriggerHandoff(NeighborSide.Right);
+                    bool t2 = sb.SelfTestTriggerHandoff(NeighborSide.Left);
+                    Pump(400);
+                    bool mutual = sa.ControlledBy == 2 && sb.ControlledBy == 1;
+                    if (mutual)
+                        step32.Add($"MUTUALLY DRIVEN after crossed grants (sa.by={sa.ControlledBy}, sb.by={sb.ControlledBy}) - the mirroring bug");
+                    Console.WriteLine($"DIAG step32: after race sa.ControlledBy={sa.ControlledBy} sb.ControlledBy={sb.ControlledBy} (t1={t1} t2={t2})");
+
+                    // normal single handoff must still work after the fix
+                    if (sa.ControlledBy != 0) { sa.SelfTestTakeBack(); PumpUntil(() => sa.ControlledBy == 0, 3_000); }
+                    if (sb.ControlledBy != 0) { sb.SelfTestTakeBack(); PumpUntil(() => sb.ControlledBy == 0, 3_000); }
+                    bool trig = sa.SelfTestTriggerHandoff(NeighborSide.Right);
+                    bool ok = PumpUntil(() => sa.ControlledBy == 2 && sb.ControlledBy == 0, 5_000);
+                    if (!trig || !ok)
+                        step32.Add($"normal handoff broken by the fix (trig={trig}, sa.by={sa.ControlledBy}, sb.by={sb.ControlledBy})");
+
+                    // leave both free for the shutdown steps
+                    if (sa.ControlledBy != 0) { sa.SelfTestTakeBack(); PumpUntil(() => sa.ControlledBy == 0, 3_000); }
+                }
+                catch (Exception ex) { step32.Add("exception: " + ex.Message); }
+                Console.WriteLine((step32.Count == 0 ? "PASS" : "FAIL")
+                    + "  step32: crossed-grant race cannot produce mutually driven machines (v2.6.3 mirroring fix)");
+                foreach (string s in step32) Console.WriteLine("      - " + s);
+                failures.AddRange(step32.Select(s => "step32: " + s));
             }
         }
         catch (Exception ex)
