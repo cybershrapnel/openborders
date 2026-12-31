@@ -44,7 +44,7 @@ public sealed class SetupForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(560, 1446);
+        ClientSize = new Size(560, 1476);
         AutoScroll = true; // short working area => scroll instead of hiding buttons
 
         BuildUi(cfg);
@@ -434,7 +434,7 @@ public sealed class SetupForm : Form
         // ---- card 6: agent mode (debug) — token-auth control endpoint ----
         Panel card5 = Theme.CardPanel();
         card5.Location = new Point(24, 1188);
-        card5.Size = new Size(512, 150);
+        card5.Size = new Size(512, 178);
         Controls.Add(card5);
 
         card5.Controls.Add(Theme.SectionTitle("Agent mode (debug)"));
@@ -492,11 +492,24 @@ public sealed class SetupForm : Form
         };
         card5.Controls.Add(_txtAgentBind);
 
+        _chkAgentLive = new CheckBox
+        {
+            Text = "Live control (off = dry-run: actions are logged, never injected)",
+            ForeColor = Theme.Fg,
+            BackColor = Theme.Card,
+            Font = new Font("Segoe UI", 9f),
+            AutoSize = true,
+            Location = new Point(16, 120),
+            Checked = !cfg.AgentDryRun,
+            UseMnemonic = false,
+        };
+        card5.Controls.Add(_chkAgentLive);
+
         _lblAgentStatus = Theme.HintLabel(
             cfg.AgentModeEnabled
                 ? "Endpoint starts with the session after Save. Audit log: agent-audit.log beside config.json."
                 : "Off. Enabling exposes screen/input/shell control on the LAN to token holders - keep the token secret.");
-        _lblAgentStatus.Location = new Point(16, 124);
+        _lblAgentStatus.Location = new Point(16, 148);
         _lblAgentStatus.Size = new Size(480, 20);
         card5.Controls.Add(_lblAgentStatus);
 
@@ -506,20 +519,20 @@ public sealed class SetupForm : Form
             AutoSize = true,
             ForeColor = Theme.RedSoft,
             Font = new Font("Segoe UI", 8.5f),
-            Location = new Point(24, 1350),
+            Location = new Point(24, 1380),
             MaximumSize = new Size(512, 0),
             UseMnemonic = false,
         };
         Controls.Add(_lblError);
 
         Button btnCancel = Theme.FlatButton("Run in tray");
-        btnCancel.Location = new Point(272, 1394);
+        btnCancel.Location = new Point(272, 1424);
         btnCancel.Size = new Size(120, 34);
         btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
 
         Button btnSave = Theme.AccentButton("Save && connect");
-        btnSave.Location = new Point(400, 1394);
+        btnSave.Location = new Point(400, 1424);
         btnSave.Size = new Size(136, 34);
         btnSave.Click += (_, _) => TrySave();
         Controls.Add(btnSave);
@@ -651,6 +664,7 @@ public sealed class SetupForm : Form
     TextBox _txtAgentToken = null!;
     TextBox _txtAgentBind = null!;
     NumericUpDown _numAgentPort = null!;
+    CheckBox _chkAgentLive = null!;
     Label _lblAgentStatus = null!;
 
     /// <summary>One-shot probe: how many MttVDD export instances are live
@@ -694,6 +708,7 @@ public sealed class SetupForm : Form
             AgentPort = (int)_numAgentPort.Value,
             AgentToken = agentToken,
             AgentBind = string.IsNullOrWhiteSpace(_txtAgentBind.Text) ? null : _txtAgentBind.Text.Trim(),
+            AgentDryRun = !_chkAgentLive.Checked,
             FileDropDir = string.IsNullOrWhiteSpace(_txtDropDir.Text) ? null : _txtDropDir.Text.Trim(),
             FirstRun = false,
         };

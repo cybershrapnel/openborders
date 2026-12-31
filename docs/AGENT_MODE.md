@@ -17,9 +17,17 @@ trusted networks, and only for as long as you need it.
 1. Tray icon -> Setup -> **"Agent mode (debug)"** card.
 2. Tick the checkbox. A token is generated automatically on first enable
    (or press **New** to rotate it any time).
-3. Port (default **15411**) and an optional **Bind IP** (restrict the
+3. **Live control** decides how the endpoint acts:
+   - **unchecked (default) = dry-run** — input-injecting calls
+     (`click` / `move` / `scroll` / `type` / `key` / `drag` / `mouse_down`
+     / `mouse_up` / `open`) answer `{"dry_run":true,...}` and are
+     audit-logged as `<method>[dry]`, but never touch the screen.
+     Observation calls (`ping`, `capture`, `list_monitors`,
+     `list_windows`, `wait`, `clipboard_get`) stay live.
+   - **checked = live** — calls are injected for real.
+4. Port (default **15411**) and an optional **Bind IP** (restrict the
    endpoint to one local interface; empty = all).
-4. **Save & connect** — the session restarts and the endpoint starts.
+5. **Save & connect** — the session restarts and the endpoint starts.
 
 Firewall: the app adds a best-effort inbound rule (`OpenBorders agent
 (TCP <port>)`) when it can (admin). Without admin, add it manually:
@@ -36,7 +44,7 @@ Newline-delimited JSON over TCP. The first line authenticates; everything
 after is id-tagged calls:
 
 ```
-C->S  {"method":"***","token":"***"}
+C->S  {"method":"auth","token":"<token>"}
 S->C  {"ok":true,"machine":...,"machine_id":...,"version":...,"monitors":N,"protocol":1,"audit":"agent-audit.log"}
       (or {"ok":false,"error":"auth failed"} — then the connection closes)
 
@@ -53,7 +61,7 @@ start the endpoint at all (fail closed).
 |--------|------|--------|
 | `ping` | — | machine, machine_id, version, uptime_s, monitors, agent |
 | `list_monitors` | — | [{index, left, top, width, height, primary}] |
-| `capture` | monitor?=0, max_width?=1280 (0=full) | monitor, width, height, bytes, png_b64 (real PNG) |
+| `capture` | monitor?=0, max_width?=1280 (0=full), optional region x/y/width/height (clamped into the monitor) | monitor, region?, width, height, bytes, png_b64 (real PNG) |
 | `click` | x, y, monitor? (local coords; omit = absolute virtual-desktop px), button?=left, double?=0 | clicked (abs), button |
 | `move` | x, y, monitor? | moved_to |
 | `scroll` | delta (notches, + = up), optional x/y/monitor to position first | scrolled (wheel delta) |
@@ -61,12 +69,29 @@ start the endpoint at all (fail closed).
 | `key` | combo, e.g. "ctrl+shift+s", "f5", "win+e" | combo, keys (VK list) |
 | `shell` | command, shell_type?=cmd or ps, timeout_ms?=15000, cwd? | exit_code, stdout, stderr, timed_out (output capped 256 KB) |
 | `open` | target (URL / file / folder) | started |
-| `release_input` | — | releases all held buttons + modifiers (panic button) |
+| `release_input` | — | releases all held buttons + modifiers (panic button; never dry-run gated) |
+| `list_windows` | — | timed_out, windows:[{z, hwnd, title, class_name, pid, rect}] — Z-order, 200 cap, 4 s hang-resistant budget |
+| `wait` | ms?=250 (0–30000) | slept_ms |
+| `mouse_down` / `mouse_up` | button?=left, right or middle | button, down, sent |
+| `drag` | x1, y1, x2, y2, steps?=20, monitor?, button? | from, to, steps, button — move, press, interpolate, release |
+| `clipboard_get` | — | text (capped 1 MB), chars, truncated |
+| `clipboard_set` | text (max 1 MB) | set, chars |
 
 Input coordinates: with `monitor` set, x/y are local to that monitor;
 without it, absolute virtual-desktop pixels. Injection uses the same
 SendInput path (OBMK echo marker) as viewer click-to-control, so the
 driven machine's hooks see it as OpenBorders input.
+
+**Dry-run (default ON)** — freefall's safety cornerstone, adopted: while
+dry-run is on, the input-injecting methods (`click`, `move`, `scroll`,
+`type`, `key`, `drag`, `mouse_down`, `mouse_up`, `open`) answer
+`{"dry_run":true,"method":...,"note":...}` and are audit-logged as
+`<method>[dry]` — nothing is injected. The mode is a human-gated Setup
+checkbox (**Live control**), applied on Save & connect; there is
+deliberately no `set_mode` call, because the token already grants full
+control and dry-run exists to catch *accidental* actions. `release_input`
+is never gated (a panic release must always work); `shell`,
+`clipboard_set` and all observation methods stay live in both modes.
 
 ## obctl — the CLI
 
@@ -99,10 +124,15 @@ pipeline). The method name may be positional (first bare argument).
 - **Threat model**: the token IS the credential — it grants full machine
   control (shell included). Treat it like a password: LAN-only, rotate with
   **New**, disable when idle, never port-forward it to the internet.
+- **Dry-run by default**: input methods are logged, never injected,
+  until a human ticks **Live control** in Setup (see Methods above).
 - Self-test **step22** exercises the endpoint in-process (auth
   reject/accept, ping, monitors, real PNG capture, shell echo, audit
-  hygiene). Input methods are not fired in the self-test (injection is
-  covered by step11); verify those live with obctl.
+  hygiene). **step23** covers the freefall-inspired extensions: dry-run
+  gating + the `[dry]` audit marker, `list_windows` against a real Form,
+  `wait`, live `move`/`drag`/mouse holds (the config's dry-run flag is
+  flipped mid-test), clipboard round-trip, region capture — and
+  re-asserts the raw token never reaches the audit log.
 
 ## Design references
 
@@ -131,8 +161,8 @@ open implementations were studied before building:
 | Client (capture + inject + companion) | This app: `capture`/`click`/`type`/… over the agent endpoint; OBMK-marked injection |
 | Brain (LLM loop, any model) | The orchestrator — an AI agent driving `obctl` (or raw JSON-lines) |
 | Brain↔client WebSocket protocol v1 | Agent protocol v1 above — JSON-lines TCP; **token auth instead of loopback, because the brain is usually ANOTHER machine** (that is the multi-box point) |
-| Modes (dry-run default, background, drive, guide) | Not yet — dry-run is the top adoption candidate |
-| Capabilities (`ax.query`, `draw`, `routines`, `voice.out`, …) | Partial: monitors + capture; `list_windows` / UI-Automation query = planned |
+| Modes (dry-run default, background, drive, guide) | **dry-run shipped** (the default; Setup "Live control" flips it); background/drive/guide not yet |
+| Capabilities (`ax.query`, `draw`, `routines`, `voice.out`, …) | Partial: monitors + capture + `list_windows` (Win32 EnumWindows, hang-resistant); full UI-Automation element query = planned |
 | Routines (macro replay) | Not yet |
 | Confirm-before-risky / SafetyEvent | Audit log + token discipline + the human-gated Setup toggle |
 | Activity log | `agent-audit.log` (equivalent, masked args) |
@@ -150,13 +180,15 @@ orchestrator side, and drive them with obctl (or any JSON-lines client):
 capture to see, click/type/key to act, shell for anything else. Every box
 keeps its own audit log — the paper trail of what the agent did, when.
 
-Planned (not yet built) — first items informed by the freefall protocol
-study: a **dry-run mode** (plan-and-show without clicking — freefall's
-DEFAULT), `list_windows` + UI-Automation element query (their `ax.query` /
-`ax.hit`), drag + mouse/key down-up holds (their executor vocabulary),
-wait/sleep, clipboard read (`copy`), routines (macro replay), confirm
-flows for risky operations, and a machine-readable schema file for this
-protocol (they ship JSON Schema + cross-implementation spec tests — worth
-doing before the method set grows further). Also open: region capture,
-audio state, file transfer through the agent channel, broadcast calls to
-the whole grid.
+Shipped from the freefall study (v2.2.0-agent2): **dry-run default mode**
+(gated + `[dry]`-audited), `list_windows` (their `ax.query` at Win32
+depth), **drag + mouse_down/mouse_up holds** (their executor vocabulary),
+`wait`, **clipboard get/set** (their `copy`), and **region capture**.
+
+Planned (not yet built): UI-Automation **element-level query/hit** (their
+`ax.query` / `ax.hit` depth — control trees, not just windows), routines
+(macro replay), confirm flows for risky operations, a machine-readable
+schema file for this protocol (they ship JSON Schema +
+cross-implementation spec tests — worth doing before the method set grows
+further), audio state, file transfer through the agent channel, and
+broadcast calls to the whole grid.

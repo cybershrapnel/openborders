@@ -1470,6 +1470,150 @@ public static class SelfTest
                 foreach (string s in step22) Console.WriteLine("      - " + s);
                 failures.AddRange(step22.Select(s => "step22: " + s));
             }
+            // ---- step23: freefall-inspired agent extensions — dry-run gate
+            // (the freefall DEFAULT mode: input methods are planned + logged,
+            // never injected), list_windows (sees a real Form), wait, drag +
+            // mouse holds (live), clipboard round-trip, capture region, and
+            // the audit DRY marker (token still never logged).
+            {
+                List<string> step23 = new();
+                string testToken = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                string auditPath = System.IO.Path.Combine(
+                    System.IO.Path.GetTempPath(), "ob-agent-audit23-" + Guid.NewGuid().ToString("N") + ".log");
+                AppConfig agentCfg = new()
+                {
+                    MachineId = 23,
+                    MachineName = "SELFTEST-AGENT23",
+                    Port = 15498,
+                    Key = Guid.NewGuid().ToString("N"),
+                    AgentModeEnabled = true,
+                    AgentPort = 0, // ephemeral; real port read back from ListenPort
+                    AgentToken = testToken,
+                    AgentDryRun = true, // freefall-style default
+                };
+                AgentServer? agent = null;
+                try
+                {
+                    agent = new AgentServer(agentCfg) { AuditPathOverride = auditPath };
+                    agent.Start();
+                    int port = agent.ListenPort;
+                    if (port <= 0) step23.Add("server did not pick a listen port");
+                    else
+                    {
+                        // 1. dry-run gate: click is NOT injected; the response says so.
+                        (_, string r1) = AgentAuthedCall(port, testToken,
+                            "{\"id\":1,\"method\":\"click\",\"args\":{\"x\":5,\"y\":5}}");
+                        if (!r1.Contains("\"dry_run\":true"))
+                            step23.Add("dry-run click was not gated: " + r1.Substring(0, Math.Min(160, r1.Length)));
+
+                        // 2. wait works even in dry mode.
+                        (_, string r2) = AgentAuthedCall(port, testToken,
+                            "{\"id\":2,\"method\":\"wait\",\"args\":{\"ms\":50}}");
+                        if (!r2.Contains("\"slept_ms\":50"))
+                            step23.Add("wait wrong: " + r2.Substring(0, Math.Min(160, r2.Length)));
+
+                        // 3. list_windows sees a real Form title (with hwnd
+                        // fields). The form lives on a dedicated STA thread
+                        // that runs its own message pump: the self-test's
+                        // main thread is blocked on AgentAuthedCall's socket
+                        // read while the call is in flight, and a window
+                        // whose owner thread does not pump cannot answer
+                        // WM_GETTEXT - the enumerator would (correctly)
+                        // treat it as hung and skip it.
+                        System.Windows.Forms.Form f23 = new() { Text = "OBSELFTEST23-WINDOW", TopMost = true };
+                        System.Threading.Thread formThread = new(() =>
+                        {
+                            try { System.Windows.Forms.Application.Run(f23); }
+                            catch { }
+                        });
+                        formThread.SetApartmentState(System.Threading.ApartmentState.STA);
+                        formThread.IsBackground = true;
+                        try
+                        {
+                            formThread.Start();
+                            for (int i = 0; i < 60 && !f23.IsHandleCreated; i++)
+                                System.Threading.Thread.Sleep(50);
+                            (_, string r3) = AgentAuthedCall(port, testToken,
+                                "{\"id\":3,\"method\":\"list_windows\",\"args\":{}}");
+                            if (!r3.Contains("\"ok\":true") || !r3.Contains("OBSELFTEST23-WINDOW"))
+                                step23.Add("list_windows missing test window: " + r3.Substring(0, Math.Min(200, r3.Length)));
+                            else if (!r3.Contains("\"hwnd\""))
+                                step23.Add("list_windows entries lack hwnd");
+                        }
+                        finally
+                        {
+                            try
+                            {
+                                if (f23.IsHandleCreated && f23.InvokeRequired)
+                                    f23.Invoke((Action)(() => f23.Close()));
+                                else f23.Close();
+                                formThread.Join(2000);
+                            }
+                            catch { }
+                        }
+
+                        // 4. flip the SAME config instance to live — the server
+                        // reads AgentDryRun per call, no restart needed.
+                        agentCfg.AgentDryRun = false;
+                        (_, string r4) = AgentAuthedCall(port, testToken,
+                            "{\"id\":4,\"method\":\"move\",\"args\":{\"x\":10,\"y\":10}}");
+                        if (!r4.Contains("\"moved_to\"") || r4.Contains("dry_run"))
+                            step23.Add("live move not executed: " + r4.Substring(0, Math.Min(160, r4.Length)));
+
+                        // 5. drag (live): small 40x20 px drag in 5 steps.
+                        (_, string r5) = AgentAuthedCall(port, testToken,
+                            "{\"id\":5,\"method\":\"drag\",\"args\":{\"x1\":20,\"y1\":20,\"x2\":60,\"y2\":40,\"steps\":5}}");
+                        if (!r5.Contains("\"ok\":true") || !r5.Contains("\"steps\":5"))
+                            step23.Add("drag wrong: " + r5.Substring(0, Math.Min(160, r5.Length)));
+
+                        // 6. mouse_down + mouse_up (live hold pair).
+                        (_, string r6) = AgentAuthedCall(port, testToken,
+                            "{\"id\":6,\"method\":\"mouse_down\",\"args\":{\"button\":\"left\"}}");
+                        (_, string r6b) = AgentAuthedCall(port, testToken,
+                            "{\"id\":7,\"method\":\"mouse_up\",\"args\":{\"button\":\"left\"}}");
+                        if (!r6.Contains("\"sent\":true") || !r6b.Contains("\"sent\":true"))
+                            step23.Add("mouse hold wrong: " + r6 + " / " + r6b);
+
+                        // 8. clipboard round-trip (set then get; restore prev).
+                        string prevClip = "";
+                        try { prevClip = System.Windows.Forms.Clipboard.GetText(); } catch { }
+                        (_, string r8) = AgentAuthedCall(port, testToken,
+                            "{\"id\":8,\"method\":\"clipboard_set\",\"args\":{\"text\":\"obclip23\"}}");
+                        (_, string r8b) = AgentAuthedCall(port, testToken,
+                            "{\"id\":9,\"method\":\"clipboard_get\",\"args\":{}}");
+                        if (!r8.Contains("\"set\":true") || !r8b.Contains("obclip23"))
+                            step23.Add("clipboard round-trip wrong: " + r8 + " / " + r8b);
+                        try { if (prevClip.Length > 0) System.Windows.Forms.Clipboard.SetText(prevClip); } catch { }
+
+                        // 10. capture with a 16x16 region.
+                        (_, string r10) = AgentAuthedCall(port, testToken,
+                            "{\"id\":10,\"method\":\"capture\",\"args\":{\"monitor\":0,\"x\":0,\"y\":0,\"width\":16,\"height\":16}}");
+                        if (!r10.Contains("\"width\":16") || !r10.Contains("\"height\":16"))
+                            step23.Add("capture region wrong: " + r10.Substring(0, Math.Min(200, r10.Length)));
+
+                        // 11. audit log: DRY marker + new-method entries; token NEVER in it.
+                        if (!System.IO.File.Exists(auditPath)) step23.Add("audit log was not created");
+                        else
+                        {
+                            string audit = System.IO.File.ReadAllText(auditPath);
+                            if (!audit.Contains("[dry]")) step23.Add("audit log missing DRY marker");
+                            if (!audit.Contains("list_windows") || !audit.Contains("drag"))
+                                step23.Add("audit log missing new-method entries");
+                            if (audit.Contains(testToken)) step23.Add("audit log LEAKED the raw agent token");
+                        }
+                    }
+                }
+                catch (Exception ex) { step23.Add("exception: " + ex.Message); }
+                finally
+                {
+                    agent?.Dispose();
+                    try { if (System.IO.File.Exists(auditPath)) System.IO.File.Delete(auditPath); } catch { }
+                }
+                Console.WriteLine((step23.Count == 0 ? "PASS" : "FAIL")
+                    + "  step23: freefall-inspired agent extensions (dry-run gate, list_windows, drag/holds, wait, clipboard, capture region)");
+                foreach (string s in step23) Console.WriteLine("      - " + s);
+                failures.AddRange(step23.Select(s => "step23: " + s));
+            }
         }
         catch (Exception ex)
         {

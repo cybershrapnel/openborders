@@ -109,6 +109,10 @@ public sealed class AppConfig
     /// <summary>Optional: restrict the agent endpoint bind to this local IP
     /// (empty = all interfaces). Debug feature - keep the token secret.</summary>
     public string? AgentBind { get; set; }
+    /// <summary>Agent dry-run mode (freefall-style default): input-injecting
+    /// agent methods (click/move/scroll/type/key/drag/mouse_*/open) are
+    /// planned + audit-logged but never injected while true.</summary>
+    public bool AgentDryRun { get; set; } = true;
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 

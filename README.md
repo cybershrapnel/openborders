@@ -5,7 +5,7 @@ keyboard and clipboard across multiple Windows PCs. Built from scratch in
 C#/.NET 10 after a full reverse-engineering teardown of the original MWB
 installation on this machine (see `docs/RE-FINDINGS.md`).
 
-**Status: working — v2.1 (alpha).** All 22 self-test steps pass
+**Status: working — v2.1 (alpha).** All 23 self-test steps pass
 end-to-end (mesh + key-proof handshake, edge handoff, mouse/keyboard
 forwarding, clipboard sync, focus take-back, ALL mode, monitor-topology
 math, pairing crypto, LAN-pairing E2E, grid placement, live screen
@@ -198,6 +198,9 @@ on the Skydive/freefall idea, with OpenBorders as the network layer.
 - **Off by default.** Enable in Setup → "Agent mode (debug)"; a token is
   generated on first enable. Every call is audit-logged to
   `%APPDATA%\OpenBorders\agent-audit.log` (the raw token never is).
+- **Dry-run by default** (freefall's safety cornerstone): input-injecting
+  calls are answered and audit-logged but never touch the screen until a
+  human ticks **Live control** in Setup. `release_input` always works.
 - **Talk to it** with `tools/obctl.ps1`:
 
 ```powershell
@@ -299,7 +302,7 @@ openborders/
 └── src/OpenBorders/
     ├── OpenBorders.csproj       # net10.0-windows, WinForms, x64
     ├── Program.cs               # entry: --selftest | tray app | first-run wizard | firewall rules
-    ├── SelfTest.cs              # two-session end-to-end test (22 steps)
+    ├── SelfTest.cs              # two-session end-to-end test (23 steps)
     ├── Protocol/                # PacketType, Packet (24B header, v2 types 17-20), CryptoSession (AES-GCM)
     ├── Net/                     # PeerLink (one TCP peer), Mesh (listener + dialing), ScreenServer + ScreenClient (virtual-screens sideband)
     ├── Core/                    # Session (the brain), AppConfig (JSON config), ClipboardSync, PairingManager (LAN pairing + key wrap), WarpZone (edge bands), SasClient (helper-service client), AgentServer (agent-mode control endpoint), FrameExportReader (M5 frame export)

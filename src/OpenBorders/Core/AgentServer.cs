@@ -26,7 +26,7 @@ namespace OpenBorders.Core;
 /// and this stays dependency-free.
 ///
 /// Wire protocol v1:
-///   C-&gt;S: {"method":"***","token":"<token>"}      (first line; failure closes)
+///   C-&gt;S: {"method":"auth","token":"<token>"}      (first line; failure closes)
 ///   S-&gt;C: {"ok":true,"machine":...,"version":...,"monitors":N}
 ///          or {"ok":false,"error":"auth failed"}
 ///   C-&gt;S: {"id":N,"method":"m","args":{...}}
@@ -279,6 +279,22 @@ public sealed class AgentServer : IDisposable
                     DateTime t0 = DateTime.UtcNow;
                     try
                     {
+                        // Dry-run gate (freefall's default mode): screen/input
+                        // actions are planned + audit-logged but NEVER injected
+                        // while AgentDryRun is on. release_input is exempt (a
+                        // panic release must always work); shell/clipboard are
+                        // data-side actions and stay live (documented).
+                        if (_cfg.AgentDryRun && IsInputMethod(method))
+                        {
+                            Audit(conn, method + "[dry]", Summarize(args), true, "", 0);
+                            WriteResult(writer, id, new
+                            {
+                                dry_run = true,
+                                method,
+                                note = DryRunNote,
+                            });
+                            continue;
+                        }
                         object? result = Dispatch(method, args, out string? error);
                         long ms = (long)(DateTime.UtcNow - t0).TotalMilliseconds;
                         Audit(conn, method, Summarize(args), error == null, error ?? "", ms);
@@ -385,6 +401,27 @@ public sealed class AgentServer : IDisposable
                 Injector.ReleaseAll();
                 return new { released = true };
 
+            case "list_windows":
+                return ListWindows(args, ref error);
+
+            case "wait":
+                return Wait(args, ref error);
+
+            case "mouse_down":
+                return MouseButton(args, true, ref error);
+
+            case "mouse_up":
+                return MouseButton(args, false, ref error);
+
+            case "drag":
+                return Drag(args, ref error);
+
+            case "clipboard_get":
+                return ClipboardGet(args, ref error);
+
+            case "clipboard_set":
+                return ClipboardSet(args, ref error);
+
             default:
                 error = "unknown method: " + method;
                 return null;
@@ -435,9 +472,26 @@ public sealed class AgentServer : IDisposable
         int maxWidth = GetInt(args, "max_width", 1280); // 0 = full size
         MonitorRect m = mons[idx];
 
-        using Bitmap full = new(m.Width, m.Height, PixelFormat.Format24bppRgb);
+        // Optional region within the monitor (freefall-style region capture);
+        // clamped into the monitor bounds.
+        int rx = GetInt(args, "x", 0);
+        int ry = GetInt(args, "y", 0);
+        int rw = GetInt(args, "width", 0);
+        int rh = GetInt(args, "height", 0);
+        bool region = rw > 0 && rh > 0;
+        int cx = m.Left, cy = m.Top, cw = m.Width, ch = m.Height;
+        if (region)
+        {
+            int x0 = Math.Clamp(m.Left + rx, m.Left, m.Right - 1);
+            int y0 = Math.Clamp(m.Top + ry, m.Top, m.Bottom - 1);
+            int x1 = Math.Clamp(m.Left + rx + rw, x0 + 1, m.Right);
+            int y1 = Math.Clamp(m.Top + ry + rh, y0 + 1, m.Bottom);
+            cx = x0; cy = y0; cw = x1 - x0; ch = y1 - y0;
+        }
+
+        using Bitmap full = new(cw, ch, PixelFormat.Format24bppRgb);
         using (Graphics g = Graphics.FromImage(full))
-            g.CopyFromScreen(m.Left, m.Top, 0, 0, full.Size);
+            g.CopyFromScreen(cx, cy, 0, 0, full.Size);
 
         Bitmap output = full;
         Bitmap? scaled = null;
@@ -456,9 +510,11 @@ public sealed class AgentServer : IDisposable
             using MemoryStream ms = new();
             output.Save(ms, ImageFormat.Png);
             byte[] png = ms.ToArray();
+            object? regionInfo = region ? new { x = rx, y = ry, width = cw, height = ch } : null;
             return new
             {
                 monitor = idx,
+                region = regionInfo,
                 width = output.Width,
                 height = output.Height,
                 bytes = png.Length,
@@ -707,6 +763,169 @@ public sealed class AgentServer : IDisposable
         catch (Exception ex)
         {
             error = "open failed: " + ex.Message;
+            return new { };
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Freefall-inspired extensions: windows, drag/holds, wait, clipboard
+    // ------------------------------------------------------------------
+
+    private const int MaxClipboardChars = 1_000_000;
+
+    private const string DryRunNote =
+        "AgentDryRun is on - the action was NOT injected. Check 'Live control' in Setup to enable input injection.";
+
+    /// <summary>Methods the dry-run gate blocks (screen/input side effects).
+    /// release_input is deliberately NOT gated: a panic release must always
+    /// work. shell/clipboard stay live (data-side, capped, audited).</summary>
+    private static bool IsInputMethod(string method) =>
+        method is "click" or "move" or "scroll" or "type" or "key"
+                 or "drag" or "mouse_down" or "mouse_up" or "open";
+
+    private object ListWindows(JsonNode? args, ref string? error)
+    {
+        // Enumeration runs on a background thread with a hard timeout:
+        // GetWindowText* can block for seconds on a window whose owning
+        // thread is hung (cross-thread WM_GETTEXT), and a debug endpoint
+        // must never stall the connection handler. A timed-out enumeration
+        // returns the partial snapshot plus timed_out:true.
+        var wins = WindowEnumerator.ListSafe(200, 4000, out bool timedOut);
+        return new
+        {
+            timed_out = timedOut,
+            windows = wins.Select((w, i) => (object)new
+            {
+                z = i,
+                hwnd = w.Hwnd.ToInt64(),
+                title = w.Title,
+                class_name = w.Class,
+                pid = w.Pid,
+                rect = new
+                {
+                    left = w.Rect.left,
+                    top = w.Rect.top,
+                    width = w.Rect.right - w.Rect.left,
+                    height = w.Rect.bottom - w.Rect.top,
+                },
+            }).ToArray(),
+        };
+    }
+
+    private object Wait(JsonNode? args, ref string? error)
+    {
+        int ms = Math.Clamp(GetInt(args, "ms", 250), 0, 30_000);
+        Thread.Sleep(ms);
+        return new { slept_ms = ms };
+    }
+
+    private object MouseButton(JsonNode? args, bool down, ref string? error)
+    {
+        string button = (GetStr(args, "button") ?? "left").ToLowerInvariant();
+        bool ok = button switch
+        {
+            "right" => down ? Injector.RightDown() : Injector.RightUp(),
+            "middle" => down ? Injector.MiddleDown() : Injector.MiddleUp(),
+            _ => down ? Injector.LeftDown() : Injector.LeftUp(),
+        };
+        if (!ok) error = "SendInput failed";
+        return new { button, down, sent = ok };
+    }
+
+    private object Drag(JsonNode? args, ref string? error)
+    {
+        var mons = SafeMonitors();
+        if (mons.Count == 0) { error = "no monitors visible"; return new { }; }
+        int x1 = GetInt(args, "x1", 0), y1 = GetInt(args, "y1", 0);
+        int x2 = GetInt(args, "x2", 0), y2 = GetInt(args, "y2", 0);
+        int? monIdx = null;
+        try { monIdx = args?["monitor"] is not null ? args["monitor"]!.GetValue<int>() : null; } catch { }
+        if (monIdx.HasValue && (monIdx.Value < 0 || monIdx.Value >= mons.Count))
+        { error = $"monitor {monIdx.Value} out of range"; return new { }; }
+
+        int offX = monIdx.HasValue ? mons[monIdx.Value].Left : 0;
+        int offY = monIdx.HasValue ? mons[monIdx.Value].Top : 0;
+        var vd = VirtualBounds(mons);
+        (int nx, int ny) Norm(int px, int py) => (
+            ClampNorm(px + offX, vd.left, vd.right - vd.left),
+            ClampNorm(py + offY, vd.top, vd.bottom - vd.top));
+
+        int steps = Math.Clamp(GetInt(args, "steps", 20), 2, 200);
+        string button = (GetStr(args, "button") ?? "left").ToLowerInvariant();
+        (uint down, uint up) = button switch
+        {
+            "right" => (Native.MOUSEEVENTF_RIGHTDOWN, Native.MOUSEEVENTF_RIGHTUP),
+            "middle" => (Native.MOUSEEVENTF_MIDDLEDOWN, Native.MOUSEEVENTF_MIDDLEUP),
+            _ => (Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP),
+        };
+
+        var (sx, sy) = Norm(x1, y1);
+        Injector.MoveAbsolute(sx, sy);
+        Thread.Sleep(30);
+        Injector.Button(down);
+        Thread.Sleep(60);
+        for (int i = 1; i <= steps; i++)
+        {
+            var (ix, iy) = Norm(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
+            Injector.MoveAbsolute(ix, iy);
+            Thread.Sleep(10);
+        }
+        Injector.Button(up);
+        return new
+        {
+            from = new { x = x1 + offX, y = y1 + offY },
+            to = new { x = x2 + offX, y = y2 + offY },
+            steps,
+            button,
+        };
+    }
+
+    /// <summary>Clipboard calls need an STA thread; the connection handlers
+    /// run MTA, so every clipboard op gets its own short-lived STA thread.</summary>
+    private static T RunSta<T>(Func<T> action)
+    {
+        T result = default!;
+        Exception? err = null;
+        using ManualResetEventSlim done = new(false);
+        Thread t = new(() =>
+        {
+            try { result = action(); }
+            catch (Exception ex) { err = ex; }
+            finally { done.Set(); }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.IsBackground = true;
+        t.Start();
+        if (!done.Wait(8000)) throw new TimeoutException("clipboard operation timed out");
+        if (err != null) throw new InvalidOperationException("clipboard failed: " + err.Message);
+        return result;
+    }
+
+    private object ClipboardGet(JsonNode? args, ref string? error)
+    {
+        try
+        {
+            string text = RunSta(() => System.Windows.Forms.Clipboard.GetText());
+            bool truncated = text.Length > MaxClipboardChars;
+            if (truncated) text = text.Substring(0, MaxClipboardChars);
+            return new { text, chars = text.Length, truncated };
+        }
+        catch (Exception ex) { error = ex.Message; return new { }; }
+    }
+
+    private object ClipboardSet(JsonNode? args, ref string? error)
+    {
+        string? text = GetStr(args, "text");
+        if (text == null) { error = "text is required"; return new { }; }
+        if (text.Length > MaxClipboardChars) { error = $"text too long (max {MaxClipboardChars})"; return new { }; }
+        try
+        {
+            RunSta(() => { System.Windows.Forms.Clipboard.SetText(text); return true; });
+            return new { set = true, chars = text.Length };
+        }
+        catch (Exception ex)
+        {
+            error = "clipboard set failed (clipboard may be locked by another app): " + ex.Message;
             return new { };
         }
     }
