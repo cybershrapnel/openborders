@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using OpenBorders.Core;
 
 namespace OpenBorders.Ui;
@@ -826,6 +826,15 @@ public sealed class SetupForm : Form
             // settings save would reset them to defaults.
             ProbeNotify = _cfg.ProbeNotify,
             ProbeNotifyIgnoreIps = new List<string>(_cfg.ProbeNotifyIgnoreIps),
+            // v2.6.10: absolute-layout own cell + kill switch + static peers are
+            // not edited here - carry them over or a settings save would reset
+            // own-cell to (0,0) (validation then rejects the master's legit
+            // (0,0) cell: "ripper sits on this machine's own cell"), silently
+            // re-enable input control, and drop the brain's static peer list.
+            SelfGridX = _cfg.SelfGridX,
+            SelfGridY = _cfg.SelfGridY,
+            InputControlEnabled = _cfg.InputControlEnabled,
+            StaticPeerAgents = new List<StaticPeerAgent>(_cfg.StaticPeerAgents),
             FileDropDir = string.IsNullOrWhiteSpace(_txtDropDir.Text) ? null : _txtDropDir.Text.Trim(),
             FirstRun = false,
         };

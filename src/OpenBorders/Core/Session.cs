@@ -115,6 +115,13 @@ public sealed class Session : IInputSink
     private NeighborSide _reclaimGuardSide = (NeighborSide)(-1);
     private long _reclaimGuardUntil; // UTC ms
 
+    // v2.6.10: post-landing grant-back window (the bounce fix). After I take
+    // focus via a grant, I refuse to hand focus straight back to that same
+    // machine for 2s unless the cursor travels >200px from the landing point.
+    private uint _grantBackSourceId;
+    private long _grantBackUntil;
+    private int _grantBackAnchorX = -1, _grantBackAnchorY = -1;
+
     // v2.6.4 (P1 loop fix): the machine that last granted focus to me and the
     // moment I took it. The void-edge fallback must not bounce focus back to
     // that machine inside a 5s window, and the chain path must not fire within
@@ -672,6 +679,13 @@ public sealed class Session : IInputSink
             InjectedMouse?.Invoke(MouseEvents.Move | MouseEvents.Absolute, normX, normY);
             _lastLocalX = landX;
             _lastLocalY = landY;
+            // v2.6.10: arm the grant-back window against the granter (p.Src) —
+            // see TryEdgeHandoff. Corner landings + forwarded-movement wobble
+            // kept bouncing focus straight back ("the mouse won't cross").
+            _grantBackSourceId = p.Src;
+            _grantBackUntil = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + 2000;
+            _grantBackAnchorX = landX;
+            _grantBackAnchorY = landY;
 
             // I just took focus — if I was being driven, that relationship
             // ends here. Directed switches to a currently-driven neighbor
@@ -1094,6 +1108,27 @@ public sealed class Session : IInputSink
             // stop, exactly like a real monitor wall.
             Log($"edge handoff to {s}: no connected neighbor in that direction - hard stop (wall)");
             return;
+        }
+
+        // v2.6.10: post-landing grant-back window — never bounce focus straight
+        // back to the machine that just granted to me within 2s of landing,
+        // unless the cursor has traveled >200px from the landing point (proof
+        // the user moved away and is deliberately returning). Corner landings
+        // and forwarded-movement wobble made crossings feel like "the mouse
+        // won't cross at all" (land -> ~370ms -> grant-back).
+        long gbNowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+        if (neighbor.MachineId == _grantBackSourceId && gbNowMs < _grantBackUntil)
+        {
+            Native.GetCursorPos(out Native.POINT gbPt);
+            int gbDist = _grantBackAnchorX < 0
+                ? 0
+                : Math.Abs(gbPt.x - _grantBackAnchorX) + Math.Abs(gbPt.y - _grantBackAnchorY);
+            if (gbDist <= 200)
+            {
+                Log($"grant-back to machine {neighbor.MachineId} suppressed (post-landing window, {gbDist}px from landing)");
+                return;
+            }
+            _grantBackUntil = 0; // deliberate return — allow it
         }
 
         // Landing ratios (v2, monitor-aware): the across-axis position is
