@@ -115,6 +115,14 @@ public sealed class Session : IInputSink
     private NeighborSide _reclaimGuardSide = (NeighborSide)(-1);
     private long _reclaimGuardUntil; // UTC ms
 
+    // v2.6.4 (P1 loop fix): the machine that last granted focus to me and the
+    // moment I took it. The void-edge fallback must not bounce focus back to
+    // that machine inside a 5s window, and the chain path must not fire within
+    // 1.2s of a landing — together these end the grant/chain feedback loop
+    // that flipped focus every ~300ms and mirrored input across the swarm.
+    private uint _focusSourceId;
+    private long _tookFocusMs; // UTC ms
+
     public event Action? StatusChanged;
     public event Action? SettingsToggleRequested;
     public event Action? QuitRequested;
@@ -456,6 +464,8 @@ public sealed class Session : IInputSink
     {
         // Liveness for the driver-silence watchdog (any packet counts).
         lock (_stateLock) _lastPeerRx[p.Src] = Environment.TickCount64;
+        try
+        {
         switch (p.Type)
         {
             case PacketType.InputMouse: HandleInputMouse(p); break;
@@ -489,6 +499,13 @@ public sealed class Session : IInputSink
             default:
                 _clipboard?.HandlePacket(p);
                 break;
+        }
+        }
+        catch (Exception ex)
+        {
+            // v2.6.4: a malformed packet or a state race must never take the
+            // app (or the whole session) down — log and keep serving.
+            Log($"packet dispatch error ({p.Type} from {p.Src}): {ex.Message}");
         }
     }
 
@@ -604,6 +621,8 @@ public sealed class Session : IInputSink
             // retargeting spread the soup across the whole swarm.
             _pendingGrantTarget = 0;
             _relayParking = false;
+            _focusSourceId = p.Src; // v2.6.4: loop fix — fallback won't bounce back to them for 5s
+            _tookFocusMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
             _lastForwardX = -1; // re-seed delta base
 
             // Arm hysteresis so the landing edge doesn't instantly re-trigger.
@@ -994,9 +1013,14 @@ public sealed class Session : IInputSink
             // direction so the cursor can always leave this machine. Landing
             // ratios use the direction TOWARD the fallback (the target edge
             // faces me); hysteresis still arms on the ORIGINAL exit side.
+            // v2.6.4 (P1 loop fix): never bounce the fallback back to the
+            // machine that just granted me (within 5s) — that re-grant loop
+            // is what seized the swarm. Stay put instead.
+            long fbNowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
             NeighborConfig? fb = MonitorTopology.NearestConnectedNeighbor(
                 _cfg.Neighbors, _cfg.MachineId,
-                id => _mesh != null && _mesh.GetStatuses().Any(st => st.Config.MachineId == id && st.State == Net.LinkState.Connected));
+                id => _mesh != null && _mesh.GetStatuses().Any(st => st.Config.MachineId == id && st.State == Net.LinkState.Connected)
+                    && !(id == _focusSourceId && fbNowMs - _tookFocusMs < 5000));
             if (fb == null)
             {
                 Log($"edge handoff to {s} skipped: no usable neighbor in that direction (or anywhere)");
@@ -1067,6 +1091,12 @@ public sealed class Session : IInputSink
         {
             if (_allMode) return;
             if (_lockTarget != 0) return; // focus locked: chain handoffs suspended
+            // v2.6.4 (P1 loop fix): landing cooldown. A chain firing within
+            // ~1.2s of taking focus bounces straight back at the machine that
+            // just granted me — that grant/chain feedback loop seized the
+            // whole swarm (focus flipping every ~300ms, input mirrored).
+            long chainNowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+            if (chainNowMs - _tookFocusMs < 1200) return;
             if (!Native.GetCursorPos(out Native.POINT pt)) return;
             Native.RECT d = Native.GetVirtualDesktopBounds();
 
@@ -1099,9 +1129,12 @@ public sealed class Session : IInputSink
             {
                 // Void edge / disconnected target: nearest connected neighbor in
                 // any direction - a chained cursor must never dead-end either.
+                // v2.6.4: excluding the recent focus source keeps the chain from
+                // bouncing straight back (the swarm-seizing loop).
                 NeighborConfig? fb = MonitorTopology.NearestConnectedNeighbor(
                     _cfg.Neighbors, _cfg.MachineId,
-                    id => _mesh != null && _mesh.GetStatuses().Any(st => st.Config.MachineId == id && st.State == Net.LinkState.Connected));
+                    id => _mesh != null && _mesh.GetStatuses().Any(st => st.Config.MachineId == id && st.State == Net.LinkState.Connected)
+                        && !(id == _focusSourceId && chainNowMs - _tookFocusMs < 5000));
                 if (fb == null) return; // nowhere to chain - hold focus here
                 Log($"chained edge handoff: no usable neighbor at {side} - falling back to machine {fb.MachineId}");
                 neighbor = fb;
