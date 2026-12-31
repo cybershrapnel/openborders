@@ -58,6 +58,10 @@ public sealed class ProbeWatcher : IDisposable
                     catch (SocketException) { break; } // socket torn down under us
                     PairMessage? msg = PairingManager.TryParseProbe(data);
                     if (msg == null) continue;         // not a probe / wrong version / garbage
+                    // v2.6.6: file-log every probe heard — the "someone is
+                    // scanning" popup is transient; this is the evidence trail
+                    // for who is broadcasting and when.
+                    try { Session.Log($"probe heard: {(msg.Name ?? "?")} ({any.Address})"); } catch { }
                     try { ProbeHeard?.Invoke(any.Address.ToString(), msg.Name ?? ""); }
                     catch { /* a UI handler must never kill the watcher */ }
                 }

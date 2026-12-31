@@ -1071,27 +1071,16 @@ public sealed class Session : IInputSink
         if (neighbor == null || neighbor.MachineId == _cfg.MachineId
             || _mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
         {
-            // Void edge (no neighbor in that half-plane) or the one there is
-            // disconnected: fall back to the NEAREST connected neighbor in any
-            // direction so the cursor can always leave this machine. Landing
-            // ratios use the direction TOWARD the fallback (the target edge
-            // faces me); hysteresis still arms on the ORIGINAL exit side.
-            // v2.6.4 (P1 loop fix): never bounce the fallback back to the
-            // machine that just granted me (within 5s) — that re-grant loop
-            // is what seized the swarm. Stay put instead.
-            long fbNowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-            NeighborConfig? fb = MonitorTopology.NearestConnectedNeighbor(
-                _cfg.Neighbors, _cfg.MachineId,
-                id => _mesh != null && _mesh.GetStatuses().Any(st => st.Config.MachineId == id && st.State == Net.LinkState.Connected)
-                    && !(id == _focusSourceId && fbNowMs - _tookFocusMs < 5000));
-            if (fb == null)
-            {
-                Log($"edge handoff to {s} skipped: no usable neighbor in that direction (or anywhere)");
-                return;
-            }
-            Log($"edge handoff to {s}: no usable neighbor there - falling back to machine {fb.MachineId}");
-            neighbor = fb;
-            landSide = fb.Side;
+            // v2.6.6: void edge = WALL. The old "nearest connected neighbor in
+            // any direction" fallback teleported the cursor to a machine on the
+            // OPPOSITE side of the desktop: pushing Down on .109 (nothing below
+            // it) fell back to ripper on the LEFT and warped the cursor across
+            // the swarm — the user fought it with physical override and the
+            // fleet oscillated (grant/reclaim every ~200ms). Exits only go to a
+            // neighbor actually in that direction; everywhere else is a hard
+            // stop, exactly like a real monitor wall.
+            Log($"edge handoff to {s}: no connected neighbor in that direction - hard stop (wall)");
+            return;
         }
 
         // Landing ratios (v2, monitor-aware): the across-axis position is
@@ -1191,18 +1180,12 @@ public sealed class Session : IInputSink
             if (neighbor == null || neighbor.MachineId == _cfg.MachineId
                 || _mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
             {
-                // Void edge / disconnected target: nearest connected neighbor in
-                // any direction - a chained cursor must never dead-end either.
-                // v2.6.4: excluding the recent focus source keeps the chain from
-                // bouncing straight back (the swarm-seizing loop).
-                NeighborConfig? fb = MonitorTopology.NearestConnectedNeighbor(
-                    _cfg.Neighbors, _cfg.MachineId,
-                    id => _mesh != null && _mesh.GetStatuses().Any(st => st.Config.MachineId == id && st.State == Net.LinkState.Connected)
-                        && !(id == _focusSourceId && chainNowMs - _tookFocusMs < 5000));
-                if (fb == null) return; // nowhere to chain - hold focus here
-                Log($"chained edge handoff: no usable neighbor at {side} - falling back to machine {fb.MachineId}");
-                neighbor = fb;
-                landSide = fb.Side;
+                // v2.6.6: void edge = WALL for chained cursors too. The old
+                // any-direction fallback chained focus to a machine on the
+                // opposite side of the desktop (instant wrong-direction warp).
+                // Hold focus here instead; the local user reclaims naturally.
+                Log($"chained edge handoff at {side}: no connected neighbor in that direction - holding (wall)");
+                return;
             }
 
             MonitorRect? myMon = MonitorTopology.At(_myMonitors, pt.x, pt.y);
