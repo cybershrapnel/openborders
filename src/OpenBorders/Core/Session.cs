@@ -661,6 +661,13 @@ public sealed class Session : IInputSink
             // has its cursor HIDDEN — unpark before landing or focus arrives
             // on an invisible cursor ("cursor gone / visible on two screens").
             UnparkCursorLocked();
+            // v2.6.8: arm hysteresis BEFORE the landing move. MoveAbsolute fires
+            // a hook move event that must NOT re-trigger a handoff on the landing
+            // edge — the old order (move, then arm at the end) let the landing
+            // jump re-grant straight back (0.7ms bounce: .109 grants -> ripper
+            // lands -> the landing jump re-grants to .109 -> "the mouse never
+            // leaves .109"). Armed first, the hook event stays suppressed.
+            ArmHysteresisForLanding(landX, landY);
             Injector.MoveAbsolute(normX, normY);
             InjectedMouse?.Invoke(MouseEvents.Move | MouseEvents.Absolute, normX, normY);
             _lastLocalX = landX;
@@ -685,8 +692,7 @@ public sealed class Session : IInputSink
             _tookFocusMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
             _lastForwardX = -1; // re-seed delta base
 
-            // Arm hysteresis so the landing edge doesn't instantly re-trigger.
-            ArmHysteresisForLanding(landX, landY);
+            // (hysteresis arming moved ABOVE the landing move — v2.6.8)
 
             SendFocusAck(p.Src, ok: true);
             BroadcastOwnerTook();
