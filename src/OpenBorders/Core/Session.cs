@@ -85,6 +85,19 @@ public sealed class Session : IInputSink
     internal sealed record PeerCred(string Name, string Ip, int Port, string Token);
     internal readonly System.Collections.Concurrent.ConcurrentDictionary<uint, PeerCred> _peerCreds = new();
 
+    // ---- v2.6 swarm roster (unified grid; master = the brain machine) ----
+    private List<SwarmMember> _swarmRoster = new();
+    private uint _swarmMasterId;
+    private DateTime _lastRosterBroadcast = DateTime.MinValue;
+    private int _swarmRosterGen;   // bumped when a peer adopts a new roster (UI refresh)
+    private readonly Dictionary<uint, bool> _peerSyncReports = new(); // master-side: id -> honors layout sync
+    /// <summary>Latest roster received (peers). BrainServer merges it into
+    /// `machines` so the brain lists the WHOLE swarm, not just cred-sharing peers.</summary>
+    internal IReadOnlyList<SwarmMember> SwarmRoster { get { lock (_stateLock) return _swarmRoster.ToList(); } }
+    internal uint SwarmMasterId { get { lock (_stateLock) return _swarmMasterId; } }
+    internal int SwarmRosterGen => _swarmRosterGen;
+    internal bool IsSwarmMaster => _cfg.BrainModeEnabled;
+
     /// <summary>The sideband server — null until Start(). TrayApp hooks its
     /// StatusMessage for file-drop tray balloons.</summary>
     public ScreenServer? ScreenServer => _screenServer;
@@ -441,6 +454,7 @@ public sealed class Session : IInputSink
             case PacketType.KeyAck: Log($"machine {p.Src} confirmed the new security key"); break;
             case PacketType.FocusLock: HandleFocusLock(p); break;
             case PacketType.AgentCred: HandleAgentCred(p); break;
+            case PacketType.SwarmRoster: HandleSwarmRoster(p); break;
             case PacketType.Bye:
                 // Peer going away: if it was driving me, take back control.
                 lock (_stateLock)
@@ -661,6 +675,10 @@ public sealed class Session : IInputSink
                 // v2.4: re-share agent credentials so a peer's brain can route
                 // to us (no-op unless AgentShareWithGrid is on).
                 ShareAgentCredTo(peerId);
+                // v2.6: master republishes the unified roster on every link-up
+                // (covers pairing grants, key rotation, layout drags - all of
+                // them end here). Throttled to 1/s inside; no-op on peers.
+                BroadcastSwarmRoster();
             }
             else
             {
@@ -760,6 +778,152 @@ public sealed class Session : IInputSink
             seeded.Add(sp.MachineId);
         }
         return seeded;
+    }
+
+    /// <summary>v2.6 master side: build + broadcast the canonical swarm
+    /// roster. The master's own cell is the origin (0,0); neighbors keep
+    /// their configured cells. Throttled to 1/s (link-up storms collapse);
+    /// no-op when this machine is not the swarm master.</summary>
+    internal void BroadcastSwarmRoster()
+    {
+        if (!IsSwarmMaster) return;
+        if ((DateTime.UtcNow - _lastRosterBroadcast).TotalMilliseconds < 1000) return;
+        _lastRosterBroadcast = DateTime.UtcNow;
+        try
+        {
+            bool selfAgent = _cfg.AgentModeEnabled && !string.IsNullOrEmpty(_cfg.AgentToken);
+            var members = new List<SwarmMember>
+            {
+                new()
+                {
+                    Id = _cfg.MachineId, Name = _cfg.MachineName,
+                    Ip = SwarmRosterCodec.GetLocalIp(), Port = _cfg.Port,
+                    GridX = 0, GridY = 0,
+                    Flags = (byte)(SwarmRosterCodec.FMaster
+                        | (selfAgent ? SwarmRosterCodec.FAgentReady : 0)
+                        | (_cfg.SwarmLayoutSync ? SwarmRosterCodec.FSyncEnabled : 0)),
+                },
+            };
+            foreach (NeighborConfig n in _cfg.Neighbors)
+            {
+                if (!n.IsConfigured) continue;
+                bool syncOn;
+                lock (_peerSyncReports) syncOn = !_peerSyncReports.TryGetValue(n.MachineId, out bool r) || r;
+                members.Add(new SwarmMember
+                {
+                    Id = n.MachineId, Name = n.Name ?? "", Ip = n.Host ?? "", Port = (int)n.Port,
+                    GridX = n.GridX, GridY = n.GridY,
+                    Flags = (byte)((_peerCreds.ContainsKey(n.MachineId) ? SwarmRosterCodec.FAgentReady : 0)
+                        | (syncOn ? SwarmRosterCodec.FSyncEnabled : 0)),
+                });
+            }
+            Packet p = Packet.Create(PacketType.SwarmRoster, _cfg.MachineId, MachineIds.All);
+            p.RosterBytes = SwarmRosterCodec.Build(_cfg.MachineId, members);
+            // Store locally too: BrainServer's `machines` merge lists the WHOLE
+            // swarm from the master side (peers adopt via HandleSwarmRoster).
+            lock (_stateLock) _swarmRoster = members;
+            _mesh?.SendToAll(p);
+            Log($"swarm roster broadcast: {members.Count} member(s), master {_cfg.MachineId}");
+        }
+        catch (Exception ex) { Log($"swarm roster broadcast failed: {ex.Message}"); }
+    }
+
+    /// <summary>v2.6 peer side: adopt the master's canonical roster. Builds
+    /// the unified neighbor set (cells RELATIVE to my canonical cell), and
+    /// when it differs from the local config persists it + reloads the mesh
+    /// so links dial every swarm member. The Unchanged guard makes adoption
+    /// idempotent - the master rebroadcasts on every link-up and peers that
+    /// already match simply ignore it (no feedback loop).
+
+    /// Layout sync OFF (dev mode): keep the local layout, but tell the master
+    /// so it can SEE who is unsynced (1-member state report; no adoption).</summary>
+    private void HandleSwarmRoster(Packet p)
+    {
+        var parsed = SwarmRosterCodec.Parse(p.RosterBytes);
+        if (parsed == null) { Log($"machine {p.Src} sent a malformed swarm roster (ignored)"); return; }
+        (uint masterId, List<SwarmMember> members) = parsed.Value;
+
+        // (a) State report from a peer (master-side): 1-member roster whose
+        // entry is the sender; FSyncEnabled tells us whether it honors the
+        // canonical layout. Record + log; never adopt a report.
+        if (members.Count == 1 && members[0].Id == p.Src && p.Src != _cfg.MachineId && p.Src != masterId)
+        {
+            bool honors = (members[0].Flags & SwarmRosterCodec.FSyncEnabled) != 0;
+            lock (_peerSyncReports) _peerSyncReports[p.Src] = honors;
+            Log(honors
+                ? $"machine {p.Src} reports layout sync ENABLED"
+                : $"machine {p.Src} reports layout sync DISABLED (dev mode - edges may misbehave)");
+            return;
+        }
+        // (b) My own broadcast echoed back.
+        if (masterId == _cfg.MachineId) return;
+        // (c) I am the master: never adopt someone else's roster.
+        if (IsSwarmMaster)
+        {
+            Log($"ignoring swarm roster from machine {p.Src}: I am the swarm master");
+            return;
+        }
+
+        SwarmMember? me = null;
+        foreach (SwarmMember m in members) if (m.Id == _cfg.MachineId) { me = m; break; }
+        if (me == null)
+        {
+            Log($"swarm roster (master {masterId}) does not include machine {_cfg.MachineId} (ignored)");
+            return;
+        }
+
+        lock (_stateLock) { _swarmMasterId = masterId; _swarmRoster = members; }
+
+        if (!_cfg.SwarmLayoutSync)
+        {
+            // Dev mode: keep the local layout; report unsynced state to the
+            // master (unicast) so the operator can see who opted out.
+            Log("swarm roster received - layout sync is DISABLED (dev mode): keeping the local layout");
+            try
+            {
+                var selfRep = new SwarmMember
+                {
+                    Id = _cfg.MachineId, Name = _cfg.MachineName,
+                    Ip = SwarmRosterCodec.GetLocalIp(), Port = _cfg.Port,
+                    GridX = me.GridX, GridY = me.GridY, Flags = 0, // FSyncEnabled clear = "I am unsynced"
+                };
+                Packet rp = Packet.Create(PacketType.SwarmRoster, _cfg.MachineId, masterId);
+                rp.RosterBytes = SwarmRosterCodec.Build(masterId, new List<SwarmMember> { selfRep });
+                TrySend(rp, masterId);
+            }
+            catch { /* best effort */ }
+            return;
+        }
+
+        List<NeighborConfig>? views = SwarmRosterCodec.PeerViews(_cfg.MachineId, members);
+        if (views == null) return;
+
+        // Empty roster IPs (master DNS hiccup) must not wipe a known-good
+        // endpoint: keep the currently configured host for that member.
+        foreach (NeighborConfig v in views)
+        {
+            if (!string.IsNullOrEmpty(v.Host)) continue;
+            foreach (NeighborConfig cur in _cfg.Neighbors)
+                if (cur.IsConfigured && cur.MachineId == v.MachineId && !string.IsNullOrEmpty(cur.Host))
+                { v.Host = cur.Host; break; }
+        }
+
+        if (SwarmRosterCodec.Unchanged(_cfg.Neighbors, views)) return;
+
+        int before = _cfg.Neighbors.Count(n => n.IsConfigured);
+        Log($"swarm roster adopted (master {masterId}): {before} -> {views.Count} neighbor(s); reloading mesh for the unified grid");
+        _cfg.Neighbors = views;
+        try { _cfg.Save(); } catch (Exception ex) { Log($"roster config save failed: {ex.Message}"); }
+        lock (_stateLock) _swarmRosterGen++;
+        // Small jitter (key-rotation pattern) so a whole swarm adopting at
+        // once does not reconnect-storm the master.
+        int jitterMs = Random.Shared.Next(200, 900);
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(jitterMs);
+            ReloadMesh();
+        });
+        StatusChanged?.Invoke();
     }
 
     // ------------------------------------------------------------------

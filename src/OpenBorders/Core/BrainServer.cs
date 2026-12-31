@@ -352,20 +352,39 @@ public sealed class BrainServer : IDisposable
                 };
 
             case "machines":
-                return new
                 {
-                    self = new
+                    // v2.6: merge the swarm roster so the brain shows EVERY
+                    // machine in the unified grid - not just those sharing
+                    // agent credentials. Roster-only entries: agent_ready=false.
+                    var rows = new List<(uint Id, object Row)>();
+                    var seen = new HashSet<uint>();
+                    foreach ((uint pid, Session.PeerCred c) in PeerEntries)
                     {
-                        id = _cfg.MachineId,
-                        name = _cfg.MachineName,
-                        agent_ready = _cfg.AgentModeEnabled
-                                      && !string.IsNullOrEmpty(_cfg.AgentToken)
-                                      && _cfg.AgentPort > 0,
-                    },
-                    peers = PeerEntries
-                        .Select(kv => new { id = kv.Id, name = kv.Cred.Name, ip = kv.Cred.Ip, port = kv.Cred.Port, agent_ready = true })
-                        .OrderBy(p => p.id).ToList<object>(),
-                };
+                        seen.Add(pid);
+                        rows.Add((pid, new { id = pid, name = c.Name, ip = c.Ip, port = c.Port, agent_ready = true }));
+                    }
+                    if (_session != null)
+                        foreach (SwarmMember m in _session.SwarmRoster)
+                            if (!seen.Contains(m.Id) && m.Id != _cfg.MachineId)
+                            {
+                                seen.Add(m.Id);
+                                rows.Add((m.Id, new { id = m.Id, name = m.Name, ip = m.Ip, port = m.Port, agent_ready = false }));
+                            }
+                    return new
+                    {
+                        self = new
+                        {
+                            id = _cfg.MachineId,
+                            name = _cfg.MachineName,
+                            agent_ready = _cfg.AgentModeEnabled
+                                          && !string.IsNullOrEmpty(_cfg.AgentToken)
+                                          && _cfg.AgentPort > 0,
+                        },
+                        peers = rows.OrderBy(r => r.Id).Select(r => r.Row).ToList<object>(),
+                        swarm_master_id = (long)(_cfg.BrainModeEnabled ? _cfg.MachineId : (_session?.SwarmMasterId ?? 0)),
+                        layout_sync = _cfg.SwarmLayoutSync,
+                    };
+                }
 
             case "act":
                 return Act(conn, args, out error);

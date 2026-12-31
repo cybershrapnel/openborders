@@ -2179,8 +2179,8 @@ public static class SelfTest
 
                     // 7. version reports 2.5 (the rollover-observable bump).
                     (_, string c8) = AgentAuthedCall(aPort, aTok, "{\"id\":8,\"method\":\"ping\"}");
-                    if (!c8.Contains("2.5"))
-                        step27.Add("version not 2.5.x: " + c8.Substring(0, Math.Min(120, c8.Length)));
+                    if (!c8.Contains("\"version\":\"2."))
+                        step27.Add("version not 2.x: " + c8.Substring(0, Math.Min(120, c8.Length)));
                 }
                 catch (Exception ex) { step27.Add("exception: " + ex.Message); }
                 finally
@@ -2285,7 +2285,7 @@ public static class SelfTest
 
                     (_, string p1) = AgentAuthedCall(15605, bTok,
                         "{\"id\":2,\"method\":\"act\",\"args\":{\"machine\":42,\"method\":\"ping\",\"live\":true}}");
-                    if (!p1.Contains("routed") || !p1.Contains("2.5"))
+                    if (!p1.Contains("routed") || !p1.Contains("\"version\":\"2."))
                         step28.Add("static-peer live route failed: " + p1.Substring(0, Math.Min(220, p1.Length)));
 
                     (_, string p2) = AgentAuthedCall(15605, bTok,
@@ -2303,6 +2303,80 @@ public static class SelfTest
                     + "  step28: static peer credentials (injection filtering + headless-Session brain route + double-gate)");
                 foreach (string s in step28) Console.WriteLine("      - " + s);
                 failures.AddRange(step28.Select(s => "step28: " + s));
+            }
+
+            // ---- step29: swarm roster (v2.6) - codec round-trip + the pure
+            // layout math that drives unified-grid adoption (hermetic).
+            {
+                List<string> step29 = new();
+                try
+                {
+                    var members = new List<SwarmMember>
+                    {
+                        new() { Id = 1, Name = "master", Ip = "192.168.7.1", Port = 15200, GridX = 0, GridY = 0,
+                                Flags = (byte)(SwarmRosterCodec.FMaster | SwarmRosterCodec.FSyncEnabled) },
+                        new() { Id = 2, Name = "left", Ip = "192.168.7.2", Port = 15200, GridX = -1, GridY = 0,
+                                Flags = SwarmRosterCodec.FAgentReady },
+                        new() { Id = 3, Name = "up", Ip = "192.168.7.3", Port = 15200, GridX = 0, GridY = -1, Flags = 0 },
+                        new() { Id = 4, Name = "corner", Ip = "192.168.7.4", Port = 15200, GridX = 1, GridY = -1,
+                                Flags = SwarmRosterCodec.FCanTakeFocus },
+                    };
+                    byte[] wire = SwarmRosterCodec.Build(1, members);
+                    var back = SwarmRosterCodec.Parse(wire);
+                    if (back == null || back.Value.MasterId != 1 || back.Value.Members.Count != 4)
+                        step29.Add("roster round-trip failed");
+                    else
+                    {
+                        List<SwarmMember> bm = back.Value.Members;
+                        if (bm[1].Name != "left" || bm[1].Ip != "192.168.7.2" || bm[1].GridX != -1 || bm[1].Port != 15200)
+                            step29.Add("roster round-trip field mismatch");
+                        if (bm[3].Flags != SwarmRosterCodec.FCanTakeFocus) step29.Add("roster flags mismatch");
+                        if (bm[0].Name != "master") step29.Add("roster name decode mismatch");
+                    }
+                    if (SwarmRosterCodec.Parse(null) != null || SwarmRosterCodec.Parse(new byte[] { 1, 2 }) != null)
+                        step29.Add("roster parse accepted garbage");
+                    byte[] badVer = (byte[])wire.Clone();
+                    badVer[0] ^= 0xFF;
+                    if (SwarmRosterCodec.Parse(badVer) != null) step29.Add("roster version not enforced");
+
+                    // PeerViews: cells become RELATIVE to my canonical cell (machine 3 sits at (0,-1)).
+                    List<NeighborConfig>? views = SwarmRosterCodec.PeerViews(3, members);
+                    if (views == null || views.Count != 3) step29.Add("PeerViews count wrong");
+                    else
+                    {
+                        NeighborConfig v1 = views.First(v => v.MachineId == 1);
+                        NeighborConfig v4 = views.First(v => v.MachineId == 4);
+                        if (v1.GridX != 0 || v1.GridY != 1) step29.Add("PeerViews rel cell wrong (master)");
+                        if (v4.GridX != 1 || v4.GridY != 0) step29.Add("PeerViews rel cell wrong (corner)");
+                        if (!views.All(v => v.IsConfigured && v.Port == 15200)) step29.Add("PeerViews fields wrong");
+                    }
+                    if (SwarmRosterCodec.PeerViews(99, members) != null) step29.Add("PeerViews must be null when I'm absent");
+
+                    // Unchanged diff guard (convergence): same -> true; cell/endpoint/membership change -> false.
+                    // NOTE: deep copies - List<T>(other) is SHALLOW and mutating a copy's
+                    // elements would mutate the original (caught in review, v2.6.0).
+                    List<NeighborConfig> Clone(List<NeighborConfig> src) =>
+                        src.Select(v => new NeighborConfig
+                        {
+                            MachineId = v.MachineId, Name = v.Name, Host = v.Host,
+                            Port = v.Port, GridX = v.GridX, GridY = v.GridY,
+                        }).ToList();
+                    List<NeighborConfig> same = SwarmRosterCodec.PeerViews(1, members)!;
+                    if (!SwarmRosterCodec.Unchanged(same, same)) step29.Add("Unchanged(self) must be true");
+                    List<NeighborConfig> moved = Clone(same);
+                    moved[0].GridX += 1;
+                    if (SwarmRosterCodec.Unchanged(same, moved)) step29.Add("Unchanged must detect cell change");
+                    List<NeighborConfig> rehost = Clone(same);
+                    rehost.First(m => m.MachineId == 3).Host = "10.0.0.9";
+                    if (SwarmRosterCodec.Unchanged(same, rehost)) step29.Add("Unchanged must detect endpoint change");
+                    List<NeighborConfig> shrunk = same.Where(v => v.MachineId != 2).ToList();
+                    if (SwarmRosterCodec.Unchanged(same, shrunk)) step29.Add("Unchanged must detect membership change");
+                }
+                catch (Exception ex) { step29.Add("exception: " + ex.Message); }
+                Console.WriteLine((step29.Count == 0 ? "PASS" : "FAIL")
+                    + "  step29: swarm roster (codec round-trip + relative-layout math + convergence diff)");
+                foreach (string s in step29) Console.WriteLine("      - " + s);
+                failures.AddRange(step29.Select(s => "step29: " + s));
             }
         }
         catch (Exception ex)

@@ -80,7 +80,7 @@ public sealed class PairJoinForm : Form
         Task.Run(() =>
         {
             List<PairOffer> offers;
-            try { offers = PairingManager.ScanForOffers(4000); }
+            try { offers = PairingManager.ScanForOffers(4000, _cfg.MachineName); }
             catch (Exception ex) { offers = new List<PairOffer>(); UpdateStateSafe($"scan failed: {ex.Message}"); return; }
             BeginInvoke(() =>
             {

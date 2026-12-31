@@ -328,15 +328,17 @@ public sealed class PairingManager : IDisposable
     /// Scan the LAN for pairing windows: broadcast probes, collect unicast
     /// offers until <paramref name="timeoutMs"/> elapses. Binds an ephemeral
     /// UDP port (never 15201 — that belongs to hosting machines).
+    /// <paramref name="name"/> rides along in the probe so hosts can tell
+    /// WHO is scanning (additive JSON field; old hosts ignore it).
     /// </summary>
-    public static List<PairOffer> ScanForOffers(int timeoutMs = 4000)
+    public static List<PairOffer> ScanForOffers(int timeoutMs = 4000, string? name = null)
     {
         List<PairOffer> offers = new();
         using UdpClient udp = new(AddressFamily.InterNetwork);
         udp.EnableBroadcast = true;
         udp.Client.ReceiveTimeout = 500;
 
-        PairMessage probe = new() { V = MessageVersion, T = "probe" };
+        PairMessage probe = new() { V = MessageVersion, T = "probe", Name = name };
         byte[] probeBytes = JsonSerializer.SerializeToUtf8Bytes(probe, JsonOpts);
         IPEndPoint broadcast = new(IPAddress.Broadcast, UdpPort);
 
@@ -548,6 +550,20 @@ public sealed class PairingManager : IDisposable
     {
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(msg, JsonOpts);
         udp.Send(bytes, bytes.Length, to);
+    }
+
+    /// <summary>Shared probe parse for the resident ProbeWatcher (v2.6):
+    /// same JSON options as the pairing window; returns the message only for
+    /// version-matching "probe" traffic, null for everything else.</summary>
+    internal static PairMessage? TryParseProbe(byte[] data)
+    {
+        try
+        {
+            PairMessage? msg = JsonSerializer.Deserialize<PairMessage>(data, JsonOpts);
+            if (msg == null || msg.V != MessageVersion || msg.T != "probe") return null;
+            return msg;
+        }
+        catch { return null; }
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new()

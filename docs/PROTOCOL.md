@@ -377,3 +377,20 @@ viewer (ScreenClient)                        host (ScreenServer)
 2. Semantic changes (renamed fields, changed units, new crypto) → bump
    `ProtocolVersion`; mismatch ⇒ `Error(VersionMismatch)` + close.
 3. Never reuse a renumbered type value.
+
+## PacketType 22 - SwarmRoster (v2.6)
+
+Opaque payload produced by `SwarmRosterCodec.Build` (Core/SwarmRoster.cs;
+design: docs/SWARM.md):
+
+```
+[u32 version = 1][u32 masterId][u16 count]
+per member: [u32 id][u16 nameLen][name UTF-8][u16 ipLen][ip UTF-8]
+            [i32 port][i16 gridX][i16 gridY][u8 flags]
+```
+
+Broadcast by the master (brain machine) on every link-up (throttled 1/s);
+peers adopt it as relative neighbor cells and reload the mesh - the full mesh
+falls out of the existing higher-id dial rule. Flags (bit tests, append-only):
+1 FMaster, 2 FSyncEnabled, 4 FCanTakeFocus, 8 FAgentReady. Old builds parse
+the unknown type as empty and ignore it.

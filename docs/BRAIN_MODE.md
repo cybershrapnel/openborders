@@ -159,3 +159,13 @@ local config file only, never synced, masked in audits).
 - Self-test step28: injection filtering + a headless Session whose brain
   routes live to a local agent with zero mesh sharing, plus the gated-method
   double-gate through a static peer.
+
+## v2.6 - unified swarm
+
+- `machines` merges the swarm roster: EVERY machine in the unified grid is
+  listed, not just credential-sharing peers. Roster-only entries carry
+  `agent_ready: false`. New fields: `swarm_master_id`, `layout_sync`.
+- The master (the BrainModeEnabled machine) broadcasts the canonical roster
+  on every link-up; peers adopt it and dial every member. The brain sees the
+  whole swarm even before agent credentials are shared.
+- Details: docs/SWARM.md.

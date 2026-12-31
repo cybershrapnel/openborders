@@ -155,6 +155,16 @@ public sealed class AppConfig
     /// endpoint WITHOUT the peer's share checkbox (e.g. a peer stuck on an
     /// old build). Additive field: older configs omit it (empty list).</summary>
     public List<StaticPeerAgent> StaticPeerAgents { get; set; } = new();
+    /// <summary>v2.6 swarm: honor the master's canonical layout (roster
+    /// adoption). Uncheck for dev work - the machine keeps its LOCAL layout
+    /// and tells the master it is unsynced (edges/behavior may glitch).</summary>
+    public bool SwarmLayoutSync { get; set; } = true;
+    /// <summary>v2.6 swarm: notify when a LAN machine probes for pairing
+    /// windows (resident watcher; "someone is scanning" popup).</summary>
+    public bool ProbeNotify { get; set; } = true;
+    /// <summary>v2.6 swarm: IPs the operator chose "don't ask again" for -
+    /// probe notifications from these are silently dropped.</summary>
+    public List<string> ProbeNotifyIgnoreIps { get; set; } = new();
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 

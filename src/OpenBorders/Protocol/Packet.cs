@@ -60,6 +60,7 @@ public sealed class Packet
     public byte[]? TopoBlob;     // Topology: encoded monitor layout (see MonitorTopology)
     public byte[]? KeyBytes;     // KeyRotation: UTF-8 security key
     public byte[]? CredBytes;    // AgentCred: UTF-8 agent token (brain mode, v2.4)
+    public byte[]? RosterBytes;  // SwarmRoster: opaque roster payload (v2.6)
 
     public static Packet Create(PacketType type, uint src, uint des) => new()
     {
@@ -225,6 +226,9 @@ public sealed class Packet
                 tok.AsSpan(0, tlen).CopyTo(b.AsSpan(6));
                 return b;
             }
+            case PacketType.SwarmRoster:
+                // v2.6: opaque roster payload (SwarmRosterCodec.Build output).
+                return RosterBytes ?? Array.Empty<byte>();
             default:
                 return Array.Empty<byte>(); // Bye, KeyAck and unknown: no payload
         }
@@ -331,6 +335,10 @@ public sealed class Packet
                     p.CredBytes = payload.Slice(6, tlen).ToArray();
                 break;
             }
+            case PacketType.SwarmRoster when payload.Length > 0:
+                // v2.6: opaque roster payload - SwarmRosterCodec.Parse validates.
+                p.RosterBytes = payload.ToArray();
+                break;
         }
         return p;
     }

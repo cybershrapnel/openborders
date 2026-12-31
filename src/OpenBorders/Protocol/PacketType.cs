@@ -48,6 +48,12 @@ public enum PacketType : ushort
                             //   route calls to this machine's agent endpoint.
                             //   In-memory only; dropped on link loss. Old peers
                             //   parse unknown types as empty payloads and ignore.
+    SwarmRoster = 22,       // v2.6: swarm roster (unified grid). The master
+                            //   (brain machine) broadcasts the canonical
+                            //   member list + layout; peers adopt it as
+                            //   relative neighbor cells (docs/SWARM.md).
+                            //   Payload = opaque SwarmRosterCodec bytes.
+                            //   Old peers parse unknown types as empty and ignore.
 }
 
 public static class MachineIds
