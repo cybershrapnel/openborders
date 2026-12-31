@@ -660,6 +660,17 @@ public sealed class Session : IInputSink
             }
             int landX = landMonRect.Left + (int)((long)Math.Clamp(p.PA, 0, 65535) * Math.Max(1, landMonRect.Width) / 65535);
             int landY = landMonRect.Top + (int)((long)Math.Clamp(p.PB, 0, 65535) * Math.Max(1, landMonRect.Height) / 65535);
+            // v2.6.13: landing buffer — never land flush against the landing
+            // monitor's edge. Grant ratios park the cursor ~10px from the exact
+            // boundary the grant came FROM; once the 2s grant-back window
+            // expired, any perturbation re-granted straight back ("bounces
+            // back to .109 / won't leave"). Pull the landing 48px inside so
+            // re-crossing takes a deliberate move.
+            const int LAND_BUFFER = 48;
+            if (landMonRect.Width > 2 * LAND_BUFFER)
+                landX = Math.Clamp(landX, landMonRect.Left + LAND_BUFFER, landMonRect.Left + landMonRect.Width - LAND_BUFFER);
+            if (landMonRect.Height > 2 * LAND_BUFFER)
+                landY = Math.Clamp(landY, landMonRect.Top + LAND_BUFFER, landMonRect.Top + landMonRect.Height - LAND_BUFFER);
             // SendInput absolute coords normalize over the WHOLE virtual
             // desktop, so convert the pixel landing spot back.
             Native.RECT vd = Native.GetVirtualDesktopBounds();
