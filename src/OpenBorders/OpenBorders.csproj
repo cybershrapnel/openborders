@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
@@ -8,7 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>OpenBorders</AssemblyName>
     <RootNamespace>OpenBorders</RootNamespace>
-    <Version>2.6.11</Version>
+    <Version>2.6.12</Version>
     <ApplicationIcon>openborders.ico</ApplicationIcon>
   </PropertyGroup>
 

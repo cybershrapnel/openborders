@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using OpenBorders.Input;
 using OpenBorders.Net;
 using OpenBorders.Protocol;
@@ -1073,7 +1073,7 @@ public sealed class Session : IInputSink
         if (!_inputControlEnabled) return; // v2.6.5 kill switch: no handoffs out
         if (_lockTarget != 0) return; // focus locked grid-wide: no handoffs in or out
         long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-        if (now - _lastHandoffMs < 250) return; // debounce
+        if (now - _lastHandoffMs < 120) return; // debounce (v2.6.12: 250->120ms — snappier re-crossings; flat grant-back window + reclaim guard cover the rest)
 
         Native.RECT d = Native.GetVirtualDesktopBounds();
         // v2.6.2: direction-aware edge resolution (pure helper, self-tested).
