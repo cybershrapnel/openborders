@@ -239,4 +239,24 @@ public static class MonitorTopology
         }
         return best;
     }
+
+    /// <summary>Void-edge fallback (v2.6.1): the nearest CONNECTED neighbor by
+    /// manhattan cell distance (tie -> lower id), in ANY direction. Used when
+    /// the exit half-plane holds no usable neighbor, so a cursor can always
+    /// leave its machine for the rest of the swarm. Null when nothing is
+    /// configured+connected.</summary>
+    public static NeighborConfig? NearestConnectedNeighbor(
+        IReadOnlyList<NeighborConfig> neighbors, uint selfId, Func<uint, bool> isConnected)
+    {
+        NeighborConfig? best = null;
+        int bestScore = int.MaxValue;
+        foreach (NeighborConfig n in neighbors)
+        {
+            if (!n.IsConfigured || n.MachineId == selfId || !isConnected(n.MachineId)) continue;
+            int score = Math.Abs(n.GridX) + Math.Abs(n.GridY);
+            if (score < bestScore || (score == bestScore && best != null && n.MachineId < best.MachineId))
+            { bestScore = score; best = n; }
+        }
+        return best;
+    }
 }

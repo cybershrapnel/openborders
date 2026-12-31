@@ -978,12 +978,26 @@ public sealed class Session : IInputSink
             return;
 
         NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, s);
-        if (neighbor == null) return; // no machine in that direction
-
-        if (_mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
+        NeighborSide landSide = s;
+        if (neighbor == null || neighbor.MachineId == _cfg.MachineId
+            || _mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
         {
-            Log($"edge handoff to {s} skipped: machine {neighbor.MachineId} not connected");
-            return;
+            // Void edge (no neighbor in that half-plane) or the one there is
+            // disconnected: fall back to the NEAREST connected neighbor in any
+            // direction so the cursor can always leave this machine. Landing
+            // ratios use the direction TOWARD the fallback (the target edge
+            // faces me); hysteresis still arms on the ORIGINAL exit side.
+            NeighborConfig? fb = MonitorTopology.NearestConnectedNeighbor(
+                _cfg.Neighbors, _cfg.MachineId,
+                id => _mesh != null && _mesh.GetStatuses().Any(st => st.Config.MachineId == id && st.State == Net.LinkState.Connected));
+            if (fb == null)
+            {
+                Log($"edge handoff to {s} skipped: no usable neighbor in that direction (or anywhere)");
+                return;
+            }
+            Log($"edge handoff to {s}: no usable neighbor there - falling back to machine {fb.MachineId}");
+            neighbor = fb;
+            landSide = fb.Side;
         }
 
         // Landing ratios (v2, monitor-aware): the across-axis position is
@@ -1007,7 +1021,7 @@ public sealed class Session : IInputSink
         }
 
         int ratioX, ratioY;
-        switch (s)
+        switch (landSide)
         {
             case NeighborSide.Right:
                 ratioX = 512; ratioY = (int)((long)(y - refTop) * 65535 / refH); break;
@@ -1019,7 +1033,7 @@ public sealed class Session : IInputSink
                 ratioY = 65000; ratioX = (int)((long)(x - refLeft) * 65535 / refW); break;
         }
         if (zone != null) WarpZoneLogic.ApplyLanding(zone, ref ratioX, ref ratioY);
-        int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, s, myMon);
+        int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, landSide, myMon);
 
         _lastHandoffMs = now;
         _pendingGrantTarget = neighbor.MachineId;
@@ -1062,9 +1076,20 @@ public sealed class Session : IInputSink
                 return; // outside this side's warp band — hold the chain
 
             NeighborConfig? neighbor = MonitorTopology.PickNeighborForExit(_cfg.Neighbors, side);
-            if (neighbor == null || neighbor.MachineId == _cfg.MachineId) return;
-            if (_mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
-                return;
+            NeighborSide landSide = side;
+            if (neighbor == null || neighbor.MachineId == _cfg.MachineId
+                || _mesh == null || !_mesh.GetStatuses().Any(st => st.Config.MachineId == neighbor.MachineId && st.State == Net.LinkState.Connected))
+            {
+                // Void edge / disconnected target: nearest connected neighbor in
+                // any direction - a chained cursor must never dead-end either.
+                NeighborConfig? fb = MonitorTopology.NearestConnectedNeighbor(
+                    _cfg.Neighbors, _cfg.MachineId,
+                    id => _mesh != null && _mesh.GetStatuses().Any(st => st.Config.MachineId == id && st.State == Net.LinkState.Connected));
+                if (fb == null) return; // nowhere to chain - hold focus here
+                Log($"chained edge handoff: no usable neighbor at {side} - falling back to machine {fb.MachineId}");
+                neighbor = fb;
+                landSide = fb.Side;
+            }
 
             MonitorRect? myMon = MonitorTopology.At(_myMonitors, pt.x, pt.y);
             int refLeft, refTop, refW, refH;
@@ -1080,7 +1105,7 @@ public sealed class Session : IInputSink
             }
 
             int ratioX, ratioY;
-            switch (side)
+            switch (landSide)
             {
                 case NeighborSide.Right: ratioX = 512; ratioY = (int)((long)(pt.y - refTop) * 65535 / refH); break;
                 case NeighborSide.Left: ratioX = 65000; ratioY = (int)((long)(pt.y - refTop) * 65535 / refH); break;
@@ -1088,7 +1113,7 @@ public sealed class Session : IInputSink
                 default: ratioY = 65000; ratioX = (int)((long)(pt.x - refLeft) * 65535 / refW); break;
             }
             if (zone != null) WarpZoneLogic.ApplyLanding(zone, ref ratioX, ref ratioY);
-            int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, side, myMon);
+            int landMonitor = PickLandingMonitorIndex(neighbor.MachineId, landSide, myMon);
 
             _suppressSide = side;
             _suppressAnchorX = pt.x;
@@ -1471,11 +1496,15 @@ public sealed class Session : IInputSink
 
     private void ArmHysteresisForLanding(int landX, int landY)
     {
+        // 24px arm zone (v2.6.1): landing ratios inset the cursor ~8-15px from
+        // the edge, so a 2px zone never armed and a chained cursor instantly
+        // re-crossed back (reclaim/grant ping-pong at boundaries). The clear
+        // threshold (64px inward) still bounds the hysteresis.
         Native.RECT d = Native.GetVirtualDesktopBounds();
-        if (landX <= d.left + 2) { _suppressSide = NeighborSide.Left; }
-        else if (landX >= d.right - 2) { _suppressSide = NeighborSide.Right; }
-        else if (landY <= d.top + 2) { _suppressSide = NeighborSide.Up; }
-        else if (landY >= d.bottom - 2) { _suppressSide = NeighborSide.Down; }
+        if (landX <= d.left + 24) { _suppressSide = NeighborSide.Left; }
+        else if (landX >= d.right - 24) { _suppressSide = NeighborSide.Right; }
+        else if (landY <= d.top + 24) { _suppressSide = NeighborSide.Up; }
+        else if (landY >= d.bottom - 24) { _suppressSide = NeighborSide.Down; }
         else _suppressSide = (NeighborSide)(-1);
         _suppressAnchorX = landX;
         _suppressAnchorY = landY;

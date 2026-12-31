@@ -2378,6 +2378,44 @@ public static class SelfTest
                 foreach (string s in step29) Console.WriteLine("      - " + s);
                 failures.AddRange(step29.Select(s => "step29: " + s));
             }
+
+            // ---- step30: void-edge fallback (v2.6.1) - the exit half-plane can
+            // hold no usable neighbor; the fallback must then pick the nearest
+            // CONNECTED neighbor in any direction (hermetic, no mesh).
+            {
+                List<string> step30 = new();
+                try
+                {
+                    static NeighborConfig N(uint id, int x, int y) =>
+                        new() { MachineId = id, GridX = x, GridY = y, Host = "10.0.0." + id, Name = "m" + id, Port = 15200 };
+
+                    // Half-plane void: nothing right of me -> null (the old dead end).
+                    List<NeighborConfig> leftOnly = new() { N(2, -1, 0) };
+                    if (OpenBorders.Input.MonitorTopology.PickNeighborForExit(leftOnly, NeighborSide.Right) != null)
+                        step30.Add("PickNeighborForExit must be null in an empty half-plane");
+                    if (OpenBorders.Input.MonitorTopology.PickNeighborForExit(leftOnly, NeighborSide.Left)?.MachineId != 2)
+                        step30.Add("PickNeighborForExit lost the aligned neighbor");
+
+                    // Fallback selection: self excluded, disconnected skipped,
+                    // nearest manhattan wins, tie -> lower id.
+                    List<NeighborConfig> grid = new() { N(1, 0, 0), N(5, 1, 0), N(6, 2, 0), N(3, -1, -1), N(4, 0, 1) };
+                    HashSet<uint> up1 = new() { 1, 5, 3, 4 };   // 6 disconnected
+                    NeighborConfig? pick = OpenBorders.Input.MonitorTopology.NearestConnectedNeighbor(grid, 1, id => up1.Contains(id));
+                    // 5 (score 1) vs 4 (score 1) tie -> lower id 4; 6 skipped (disconnected); 3 is score 2.
+                    if (pick == null || pick.MachineId != 4) step30.Add("fallback tie-break/lower-id wrong");
+                    HashSet<uint> up2 = new() { 1, 5, 3 };
+                    NeighborConfig? pick2 = OpenBorders.Input.MonitorTopology.NearestConnectedNeighbor(grid, 1, id => up2.Contains(id));
+                    if (pick2 == null || pick2.MachineId != 5) step30.Add("fallback nearest-connected wrong");
+                    if (pick2 != null && pick2.Side != NeighborSide.Right) step30.Add("fallback landing side wrong");
+                    if (OpenBorders.Input.MonitorTopology.NearestConnectedNeighbor(grid, 1, _ => false) != null)
+                        step30.Add("fallback must be null when nothing is connected");
+                }
+                catch (Exception ex) { step30.Add("exception: " + ex.Message); }
+                Console.WriteLine((step30.Count == 0 ? "PASS" : "FAIL")
+                    + "  step30: void-edge fallback (half-plane nulls + nearest-connected selection + tie-break)");
+                foreach (string s in step30) Console.WriteLine("      - " + s);
+                failures.AddRange(step30.Select(s => "step30: " + s));
+            }
         }
         catch (Exception ex)
         {

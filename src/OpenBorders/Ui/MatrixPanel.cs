@@ -51,6 +51,8 @@ public sealed class MatrixPanel : Control
     static readonly Font FChip = new("Segoe UI", 9.5f, FontStyle.Bold);
     static readonly Font FSmall = new("Segoe UI", 8f);
     static readonly Font FTiny = new("Segoe UI", 7.5f);
+    static readonly Font FChipMid = new("Segoe UI", 8.5f, FontStyle.Bold);
+    static readonly Font FChipSml = new("Segoe UI", 7.5f, FontStyle.Bold);
     static readonly Font FPlus = new("Segoe UI", 15f, FontStyle.Bold);
 
     AppConfig _cfg = new();
@@ -61,6 +63,10 @@ public sealed class MatrixPanel : Control
     readonly Dictionary<(int X, int Y), RectangleF> _cellRects = new();
     readonly List<RectangleF> _monitorRects = new();
     float _cellSize = 96;
+
+    // Chip hover tooltip (v2.6.1): the full identity that never truncates.
+    readonly ToolTip _chipTip = new() { InitialDelay = 300, AutomaticDelay = 200 };
+    uint _tipChipId;
 
     // Drag state.
     NeighborConfig? _drag;
@@ -299,23 +305,31 @@ public sealed class MatrixPanel : Control
 
         // Content vertically centered so the card works at any cell size.
         float top = rect.Y + Math.Max(8, (rect.Height - 52) / 2f);
+        // Status LED top-right so the name line gets the full chip width.
         using (SolidBrush dot = new(st))
-            g.FillEllipse(dot, rect.X + 10, top + 3, 9, 9);
+            g.FillEllipse(dot, rect.Right - 15, top + 2, 8, 8);
 
         string name = string.IsNullOrWhiteSpace(n.Name) ? $"machine {n.MachineId}" : n.Name;
-        TextRenderer.DrawText(g, name, FChip,
-            new Rectangle((int)rect.X + 24, (int)top - 1, (int)rect.Width - 32, 18),
+        Rectangle nameRect = new((int)rect.X + 10, (int)top - 1, (int)rect.Width - 30, 18);
+        // Adaptive name font: shrink until it fits (long hostnames stay legible
+        // instead of ellipsizing at 9.5pt); the tooltip carries the full text.
+        Font nameFont = FChip;
+        if (TextRenderer.MeasureText(g, name, FChip).Width > nameRect.Width) nameFont = FChipMid;
+        if (TextRenderer.MeasureText(g, name, nameFont).Width > nameRect.Width) nameFont = FChipSml;
+        TextRenderer.DrawText(g, name, nameFont, nameRect,
             Fg, TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
 
-        string sub = $"id {n.MachineId}" + (n.Host.Trim().Length > 0 ? $" · {n.Host}" : "");
+        // Full endpoint on its own line (v2.6.1): "id N · host" used to eat the
+        // width and truncate the IP to "192.1..."; the id moved to the tiny line.
+        string sub = n.Host.Trim().Length > 0 ? n.Host.Trim() : $"id {n.MachineId}";
         TextRenderer.DrawText(g, sub, FSmall,
             new Rectangle((int)rect.X + 10, (int)top + 21, (int)rect.Width - 18, 15),
             Dim, TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
 
-        // Tiny cell coordinate (roomy cards only) — sanity-check lines/L-shapes.
+        // Tiny id + cell coordinate (roomy cards only) — sanity-check lines/L-shapes.
         if (rect.Height >= 80)
-            TextRenderer.DrawText(g, $"{n.GridX},{n.GridY}", FTiny,
-                new Rectangle((int)rect.Right - 36, (int)rect.Bottom - 15, 31, 13),
+            TextRenderer.DrawText(g, $"id {n.MachineId} · {n.GridX},{n.GridY}", FTiny,
+                new Rectangle((int)rect.Right - 88, (int)rect.Bottom - 15, 80, 13),
                 Hint, TextFormatFlags.Right | TextFormatFlags.NoPrefix);
     }
 
@@ -346,6 +360,7 @@ public sealed class MatrixPanel : Control
             NeighborConfig? n = ChipAt(e.Location);
             if (n != null)
             {
+                _chipTip.RemoveAll();
                 _drag = n;
                 _dragPos = e.Location;
                 Capture = true;
@@ -371,7 +386,24 @@ public sealed class MatrixPanel : Control
         }
         else
         {
-            Cursor = ChipAt(e.Location) != null ? Cursors.Hand : Cursors.Default;
+            NeighborConfig? hover = ChipAt(e.Location);
+            Cursor = hover != null ? Cursors.Hand : Cursors.Default;
+            uint hoverId = hover?.MachineId ?? 0;
+            if (hoverId != _tipChipId)
+            {
+                _tipChipId = hoverId;
+                _chipTip.RemoveAll();
+                if (hover != null)
+                {
+                    string state = _states.TryGetValue(hover.MachineId, out LinkState ls) ? ls.ToString() : "unknown";
+                    string hoverName = string.IsNullOrWhiteSpace(hover.Name) ? $"machine {hover.MachineId}" : hover.Name;
+                    _chipTip.Show(
+                        $"{hoverName}\n"
+                        + $"id {hover.MachineId} · {hover.Host}:{hover.Port}\n"
+                        + $"status: {state} · cell ({hover.GridX},{hover.GridY})",
+                        this, e.X, e.Y + 20, 4000);
+                }
+            }
         }
     }
 
@@ -419,6 +451,8 @@ public sealed class MatrixPanel : Control
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
+        _chipTip.RemoveAll();
+        _tipChipId = 0;
         if (_drag == null) Cursor = Cursors.Default;
     }
 
