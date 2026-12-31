@@ -75,6 +75,11 @@ public sealed class AgentServer : IDisposable
 
     public AgentServer(AppConfig cfg) { _cfg = cfg; }
 
+    /// <summary>v2.6.5: the live session for the input-control kill switch
+    /// (set_input_control). Optional — standalone/test agents just flip the
+    /// config field; Session wires itself in at Start.</summary>
+    internal Session? Session { get; set; }
+
     private static string Version =>
         Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "1.0";
 
@@ -351,6 +356,7 @@ public sealed class AgentServer : IDisposable
                 return new
                 {
                     machine = _cfg.MachineName,
+                    input_control = Session?.InputControlEnabled ?? _cfg.InputControlEnabled,
                     machine_id = _cfg.MachineId,
                     version = Version,
                     uptime_s = (int)(DateTime.UtcNow - _startedUtc).TotalSeconds,
@@ -400,6 +406,24 @@ public sealed class AgentServer : IDisposable
             case "release_input":
                 Injector.ReleaseAll();
                 return new { released = true };
+
+            case "set_input_control":
+                {
+                    // v2.6.5 kill switch: toggle THIS machine's input sharing
+                    // (forward/inject/handoff) WITHOUT closing the app — mesh,
+                    // agent, brain and screens stay up for debugging. Ops
+                    // toggle, not input injection: deliberately NOT dry-run
+                    // gated (disabling is always safe; it only stops activity).
+                    var jEn = args?["enabled"];
+                    if (jEn is not JsonValue jv || !jv.TryGetValue<bool>(out bool en))
+                    {
+                        error = "missing or non-boolean 'enabled'";
+                        return null;
+                    }
+                    if (Session != null) Session.SetInputControlEnabled(en);
+                    else { _cfg.InputControlEnabled = en; try { _cfg.Save(); } catch { } }
+                    return new { ok = true, input_control = en };
+                }
 
             case "list_windows":
                 return ListWindows(args, ref error);

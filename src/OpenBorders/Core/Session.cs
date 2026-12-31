@@ -123,6 +123,50 @@ public sealed class Session : IInputSink
     private uint _focusSourceId;
     private long _tookFocusMs; // UTC ms
 
+    // v2.6.5 kill switch: input control (forward/inject/handoff) for THIS
+    // machine, on/off. Off = input-neutral: local input stays 100% native
+    // (FocusMode reports Owner so the hooks pass everything through),
+    // incoming input packets are dropped, grants/handoffs are refused —
+    // while mesh, agent, brain, screens and clipboard stay fully alive for
+    // debugging. Toggle from the tray menu or remotely via the agent method
+    // set_input_control. The app NEVER has to be closed to neutralize a
+    // misbehaving machine again.
+    private bool _inputControlEnabled = true;
+
+    /// <summary>v2.6.5: true = this machine participates in input sharing.</summary>
+    public bool InputControlEnabled => _inputControlEnabled;
+
+    /// <summary>v2.6.5 kill switch — tray toggle + remote set_input_control.
+    /// Disabling releases injected state and unparks the cursor (a debug
+    /// machine must always show its own cursor); re-enabling clears the
+    /// stale driven relationship (its input was dropped the whole window)
+    /// and comes back native — edge handoffs rejoin the swarm naturally.</summary>
+    public void SetInputControlEnabled(bool enabled)
+    {
+        lock (_stateLock)
+        {
+            if (_inputControlEnabled == enabled) return;
+            _inputControlEnabled = enabled;
+            if (enabled)
+            {
+                if (_controlledBy != 0)
+                {
+                    _controlledBy = 0;
+                    Log("cleared stale driven state on re-enable (back to native)");
+                }
+            }
+            else
+            {
+                Injector.ReleaseAll();  // clear any stuck injected buttons
+                UnparkCursorLocked();   // cursor must be visible on a debug machine
+            }
+            Log($"input control {(enabled ? "ENABLED" : "DISABLED (debug kill switch)")}");
+            StatusChanged?.Invoke();
+        }
+        _cfg.InputControlEnabled = enabled;
+        try { _cfg.Save(); } catch { /* best effort */ }
+    }
+
     public event Action? StatusChanged;
     public event Action? SettingsToggleRequested;
     public event Action? QuitRequested;
@@ -145,6 +189,7 @@ public sealed class Session : IInputSink
     /// scenarios (self-test) where no global hooks should be grabbed.</summary>
     public void Start(bool installInputHooks = true)
     {
+        _inputControlEnabled = _cfg.InputControlEnabled; // v2.6.5: kill-switch state survives restarts
         _myMonitors = MonitorTopology.GetLocalMonitors();
         _mesh = new Mesh(_cfg);
         _mesh.PacketReceived += OnPacket;
@@ -177,6 +222,7 @@ public sealed class Session : IInputSink
         if (_cfg.AgentModeEnabled)
         {
             _agentServer = new AgentServer(_cfg);
+            _agentServer.Session = this; // v2.6.5: set_input_control reaches the live session
             _agentServer.StatusMessage += msg => Log(msg);
             try { _agentServer.Start(); }
             catch (Exception ex) { Log($"agent server failed to start: {ex.Message}"); _agentServer = null; }
@@ -251,6 +297,10 @@ public sealed class Session : IInputSink
     {
         get
         {
+            // v2.6.5 kill switch: report Owner so the hooks pass ALL local
+            // input through natively (no suppression, no forwarding, no edge
+            // detection) while this machine is input-neutral.
+            if (!_inputControlEnabled) return FocusMode.Owner;
             lock (_stateLock)
             {
                 // ALL mode is uniform (MWB semantics): every machine keeps its
@@ -511,6 +561,7 @@ public sealed class Session : IInputSink
 
     private void HandleInputMouse(Packet p)
     {
+        if (!_inputControlEnabled) return; // v2.6.5 kill switch: drop forwarded input
         lock (_stateLock) _lastInputPeer = p.Src;
         // Acceptance rule: input from any key-authenticated peer is accepted.
         // A machine only ever receives input from machines that declared it
@@ -562,6 +613,7 @@ public sealed class Session : IInputSink
 
     private void HandleInputKey(Packet p)
     {
+        if (!_inputControlEnabled) return; // v2.6.5 kill switch: drop forwarded input
         lock (_stateLock) _lastInputPeer = p.Src;
         // Acceptance: any authenticated peer (see HandleInputMouse note).
         Injector.Key(p.VK, p.Scan, p.KeyFlags);
@@ -573,6 +625,14 @@ public sealed class Session : IInputSink
         // p.Src offers focus to ME: I take it, land my cursor, ack, broadcast.
         lock (_stateLock)
         {
+            if (!_inputControlEnabled)
+            {
+                // v2.6.5 kill switch: refuse grants — this machine takes no
+                // focus and injects nothing while input control is disabled.
+                SendFocusAck(p.Src, ok: false);
+                Log($"grant from {p.Src} refused: input control disabled");
+                return;
+            }
             if (_allMode)
             {
                 SendFocusAck(p.Src, ok: false); // ALL mode exits explicitly via hotkey
@@ -639,6 +699,7 @@ public sealed class Session : IInputSink
     {
         lock (_stateLock)
         {
+            if (!_inputControlEnabled) return; // v2.6.5 kill switch: focus state frozen while disabled
             if (p.Src != _pendingGrantTarget) return;
             _pendingGrantTarget = 0;
 
@@ -669,6 +730,7 @@ public sealed class Session : IInputSink
 
     private void HandleOwnerTook(Packet p)
     {
+        if (!_inputControlEnabled) return; // v2.6.5 kill switch: ignore focus retargeting
         lock (_stateLock)
         {
             if (p.OwnerId == _cfg.MachineId) return;
@@ -980,6 +1042,7 @@ public sealed class Session : IInputSink
 
     private void TryEdgeHandoff(int x, int y, int lastX, int lastY)
     {
+        if (!_inputControlEnabled) return; // v2.6.5 kill switch: no handoffs out
         if (_lockTarget != 0) return; // focus locked grid-wide: no handoffs in or out
         long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
         if (now - _lastHandoffMs < 250) return; // debounce
@@ -1089,6 +1152,7 @@ public sealed class Session : IInputSink
     {
         lock (_stateLock)
         {
+            if (!_inputControlEnabled) return; // v2.6.5 kill switch: no chain handoffs
             if (_allMode) return;
             if (_lockTarget != 0) return; // focus locked: chain handoffs suspended
             // v2.6.4 (P1 loop fix): landing cooldown. A chain firing within
@@ -1208,6 +1272,7 @@ public sealed class Session : IInputSink
     /// routes input through here while the grid is locked.</summary>
     private void RequestFocusToCore(uint neighborId)
     {
+        if (!_inputControlEnabled) return; // v2.6.5 kill switch: no directed focus requests
         if (neighborId == _cfg.MachineId) return;
         lock (_stateLock)
         {

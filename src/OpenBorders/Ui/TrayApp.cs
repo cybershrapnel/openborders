@@ -77,6 +77,14 @@ public sealed class TrayApp : ApplicationContext
         _clipboardItem = new ToolStripMenuItem("Share clipboard") { Checked = _cfg.ShareClipboard };
         _clipboardItem.Click += (_, _) => ToggleClipboard();
         _menu.Items.Add(_clipboardItem);
+        // v2.6.5 kill switch: disable THIS machine's input sharing (mouse/
+        // keyboard forwarding, injection, edge handoffs) while the app, mesh,
+        // agent and brain stay alive for debugging. Also toggled remotely via
+        // the agent method set_input_control. Never close the app to stop a
+        // misbehaving machine again.
+        _controlItem = new ToolStripMenuItem("Input control (mouse/keyboard sharing)") { Checked = _cfg.InputControlEnabled };
+        _controlItem.Click += (_, _) => ToggleInputControl();
+        _menu.Items.Add(_controlItem);
         _menu.Items.Add(new ToolStripSeparator());
         ToolStripMenuItem pairItem = new("Pair new PC… (temporary join window)");
         pairItem.Click += (_, _) => ShowPairHost();
@@ -170,11 +178,23 @@ public sealed class TrayApp : ApplicationContext
         _cfg.Save();
         _cfg = AppConfig.Load();
         _clipboardItem.Checked = _cfg.ShareClipboard;
+        _controlItem.Checked = _cfg.InputControlEnabled;
         StopSession();
         StartSession();
         RebuildSwitchMenu();
         RefreshTooltip();
         RefreshConfig();
+    }
+
+    /// <summary>v2.6.5 kill switch: tray toggle for input control.</summary>
+    private void ToggleInputControl()
+    {
+        var s = _session;
+        if (s == null) return;
+        bool now = !s.InputControlEnabled;
+        s.SetInputControlEnabled(now); // persists, logs, releases/unparks cursor
+        _controlItem.Checked = now;
+        RefreshTooltip();
     }
 
     private ToolStripLabel _statusItem;
@@ -183,6 +203,7 @@ public sealed class TrayApp : ApplicationContext
     private ToolStripMenuItem _lockNextItem = null!;
     private readonly ToolStripMenuItem _allModeItem;
     private readonly ToolStripMenuItem _clipboardItem;
+    private readonly ToolStripMenuItem _controlItem;
 
     private void StartSession()
     {

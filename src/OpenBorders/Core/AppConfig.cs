@@ -165,6 +165,13 @@ public sealed class AppConfig
     /// <summary>v2.6 swarm: IPs the operator chose "don't ask again" for -
     /// probe notifications from these are silently dropped.</summary>
     public List<string> ProbeNotifyIgnoreIps { get; set; } = new();
+
+    /// <summary>v2.6.5 kill switch: input control (mouse/keyboard forwarding,
+    /// injection, edge handoffs) for this machine. Default on. Off = this
+    /// machine is input-neutral but stays meshed/agented for debugging.
+    /// Toggled from the tray menu or remotely via agent method
+    /// set_input_control. Persisted so a restart doesn't silently re-enable.</summary>
+    public bool InputControlEnabled { get; set; } = true;
     public bool FirstRun { get; set; } = true;
     public List<NeighborConfig> Neighbors { get; set; } = new();
 
