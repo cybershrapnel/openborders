@@ -37,8 +37,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($Token)) {
-    [Console]::Error.WriteLine("no token: pass -Token <token> or set OB_AGENT_TOKEN")
-    exit 2
+    $Token = ""
+    [Console]::Error.WriteLine("warning: no token given - sending empty auth (fine when the target has auth disabled)")
 }
 
 try {

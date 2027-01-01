@@ -320,9 +320,31 @@ public static class InputHooks
     public static void ParkCursor()
     {
         SkipMouseProcessing(300);
-        Native.ShowCursor(false);
+        // v2.6.23: the REAL hide. The ShowCursor counter is per-process here and
+        // never reaches the drawn cursor, so blank the system cursor images
+        // (session-wide, counter-independent). Keep the ShowCursor decrement too
+        // (harmless; helps in any context where the counter does apply).
+        Native.BlankSystemCursors();
+        while (Native.ShowCursor(false) >= 0) { }
         Native.RECT d = Native.GetVirtualDesktopBounds();
         Native.SetCursorPos((d.left + d.right) / 2, (d.top + d.bottom) / 2);
+    }
+
+    /// <summary>v2.6.22: drift-free re-assert of the park hide. The ShowCursor
+    /// counter is SHARED system-wide: ANY app calling ShowCursor(true) once
+    /// (browsers, Electron apps, games — they routinely ensure cursor visibility)
+    /// flips the parked cursor back to VISIBLE at the park point, where it then
+    /// tracks the physical hand (moves pass through the hook for real deltas) —
+    /// the "originator's mouse mirrors the hand on two screens" bug. Call this
+    /// periodically while parked (Session's enforcement timer). Net-zero probe
+    /// first: no counter drift when already hidden; force-hide only when the
+    /// counter says visible.</summary>
+    public static void EnsureCursorHidden()
+    {
+        int ret = Native.ShowCursor(false);  // C -> C-1, returns C-1
+        Native.ShowCursor(true);             // C-1 -> C (restored, net zero)
+        if (ret >= -1)                       // original C >= 0 => visible
+            while (Native.ShowCursor(false) >= 0) { }
     }
 
     /// <summary>Restore the cursor after regaining focus. The caller then
@@ -331,6 +353,9 @@ public static class InputHooks
     public static void UnparkCursor()
     {
         SkipMouseProcessing(300);
-        Native.ShowCursor(true);
+        // v2.6.23: restore the real (blanked) system cursors, plus the ShowCursor
+        // counter in case any context still honours it.
+        Native.RestoreSystemCursors();
+        while (Native.ShowCursor(true) < 0) { }
     }
 }

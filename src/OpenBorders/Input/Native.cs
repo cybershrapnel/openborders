@@ -104,7 +104,131 @@ internal static class Native
     public static extern bool SetCursorPos(int x, int y);
 
     [DllImport("user32.dll")]
-    public static extern sbyte ShowCursor(bool bShow);
+    public static extern int ShowCursor(bool bShow);
+
+    // ---- v2.6.23: real cursor hiding. The ShowCursor counter is per-process
+    // here (proven: hide in one process, a second process reads it back visible),
+    // so it never reaches the cursor actually drawn on screen. Blank the system
+    // cursor IMAGES instead via SetSystemCursor — session-wide, counter-independent. ----
+    [DllImport("user32.dll")]
+    public static extern bool SetSystemCursor(IntPtr hcur, int id);
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr LoadCursor(IntPtr hInstance, string lpCursorName);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ICONINFO
+    {
+        public bool fIcon;          // false => cursor
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;      // 1bpp: top half XOR (draw), bottom half AND (1=transparent)
+        public IntPtr hbmColor;     // optional color bitmap
+    }
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr CreateIconIndirect(ref ICONINFO piconinfo);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateBitmap(int nWidth, int nHeight, uint cPlanes, uint cBitsPerPel, IntPtr pvBits);
+
+    [DllImport("gdi32.dll")]
+    public static extern bool DeleteObject(IntPtr ho);
+
+    [DllImport("user32.dll")]
+    public static extern bool DestroyCursor(IntPtr hCursor);
+
+    public const int SM_CXCURSOR = 13;
+    public const int SM_CYCURSOR = 14;
+
+    // System cursor resource IDs (MAKEINTRESOURCE). LoadCursor(NULL,"#<id>")
+    // loads the scheme's default for that id (used to restore after blanking).
+    public const int OCR_NORMAL = 32512;
+    public const int OCR_IBEAM = 32513;
+    public const int OCR_WAIT = 32514;
+    public const int OCR_CROSS = 32515;
+    public const int OCR_UP = 32516;
+    public const int OCR_SIZENWSE = 32642;
+    public const int OCR_SIZENESW = 32643;
+    public const int OCR_SIZEWE = 32644;
+    public const int OCR_SIZENS = 32645;
+    public const int OCR_SIZEALL = 32646;
+    public const int OCR_ICOCUR = 32647;
+    public const int OCR_NO = 32648;
+    public const int OCR_HAND = 32649;
+    public const int OCR_APPSTARTING = 32650;
+    public const int OCR_HELP = 32651;
+    public const int OCR_PERSON = 32671;
+
+    public static readonly int[] SystemCursorIds =
+    {
+        OCR_NORMAL, OCR_IBEAM, OCR_WAIT, OCR_CROSS, OCR_UP, OCR_SIZENWSE,
+        OCR_SIZENESW, OCR_SIZEWE, OCR_SIZENS, OCR_SIZEALL, OCR_ICOCUR, OCR_NO,
+        OCR_HAND, OCR_APPSTARTING, OCR_HELP, OCR_PERSON,
+    };
+
+    /// <summary>Build a fully transparent cursor (AND mask all-1s => invisible,
+    /// XOR mask all-0s => draws nothing). Returns an HCURSOR the caller hands to
+    /// SetSystemCursor (which takes ownership — do not destroy it).</summary>
+    public static IntPtr CreateBlankCursor()
+    {
+        int w = GetSystemMetrics(SM_CXCURSOR);
+        int h = GetSystemMetrics(SM_CYCURSOR);
+        if (w <= 0) w = 32;
+        if (h <= 0) h = 32;
+        int stride = ((w + 31) / 32) * 4;          // 1bpp rows padded to 32-bit
+        int maskSize = stride * h * 2;              // XOR (top) + AND (bottom)
+        byte[] bits = new byte[maskSize];
+        // CreateBitmap stores the mask BOTTOM-UP: the FIRST h rows of this buffer
+        // become the bitmap's BOTTOM (AND) half, the LAST h rows become the TOP
+        // (XOR) half. So fill the AND half with 0xFF (fully transparent) and leave
+        // the XOR half 0x00 (draw nothing) => verified invisible (0 changed pixels
+        // in the DrawIconEx pixel test). Putting 0xFF in the SECOND half instead
+        // renders a solid box — that was the v2.6.23 white-box bug.
+        for (int i = 0; i < h * stride; i++) bits[i] = 0xFF;
+        GCHandle handle = GCHandle.Alloc(bits, GCHandleType.Pinned);
+        try
+        {
+            IntPtr hbmMask = CreateBitmap(w, h * 2, 1, 1, handle.AddrOfPinnedObject());
+            if (hbmMask == IntPtr.Zero) return IntPtr.Zero;
+            ICONINFO ii = new ICONINFO
+            {
+                fIcon = false,
+                xHotspot = w / 2,
+                yHotspot = h / 2,
+                hbmMask = hbmMask,
+                hbmColor = IntPtr.Zero,
+            };
+            IntPtr hcur = CreateIconIndirect(ref ii);
+            DeleteObject(hbmMask);                  // CreateIconIndirect copies it
+            return hcur;
+        }
+        finally { handle.Free(); }
+    }
+
+    /// <summary>Blank every system cursor so nothing is drawn (the reliable
+    /// "hide" — SetSystemCursor is session-wide, unlike the per-process
+    /// ShowCursor counter).</summary>
+    public static void BlankSystemCursors()
+    {
+        foreach (int id in SystemCursorIds)
+        {
+            IntPtr blank = CreateBlankCursor();
+            if (blank != IntPtr.Zero)
+                SetSystemCursor(blank, id);          // system owns it; don't destroy
+        }
+    }
+
+    /// <summary>Restore the scheme's default cursors after blanking.</summary>
+    public static void RestoreSystemCursors()
+    {
+        foreach (int id in SystemCursorIds)
+        {
+            IntPtr def = LoadCursor(IntPtr.Zero, "#" + id.ToString());
+            if (def != IntPtr.Zero)
+                SetSystemCursor(def, id);
+        }
+    }
 
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);

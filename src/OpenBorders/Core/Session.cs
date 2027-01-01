@@ -68,6 +68,7 @@ public sealed class Session : IInputSink
     // ---- input-override safety (2026-12-31) ----
     private readonly Dictionary<uint, long> _lastPeerRx = new(); // peer id -> last packet tick
     private System.Threading.Timer? _staleTimer;               // driver-silence watchdog
+    private System.Threading.Timer? _parkEnforceTimer;         // v2.6.22: keep the parked cursor hidden
     private uint _lastInputPeer;              // peer whose input we inject (stuck-button cleanup)
 
     // ---- focus lock (v2.1): grid-wide input pin ----
@@ -210,6 +211,15 @@ public sealed class Session : IInputSink
         _staleTimer = new System.Threading.Timer(_ => CheckStaleDriver(), null,
             TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(1));
 
+        // v2.6.22 park enforcement: while this machine is DRIVEN its cursor is
+        // parked (hidden, centered). The ShowCursor counter is shared system-wide,
+        // so any app calling ShowCursor(true) can reveal the parked cursor — it
+        // then tracks the physical hand and "mirrors" the originator across two
+        // screens. Re-assert the hide on a short cadence; it is drift-free and
+        // no-ops whenever the cursor is legitimately visible (not parked).
+        _parkEnforceTimer = new System.Threading.Timer(_ => EnforceCursorParked(), null,
+            TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100));
+
         _clipboard = new ClipboardSync(_cfg, this) { PollingEnabled = _clipboardPolling };
 
         // Virtual screens sideband (grid port + 102): view-only streaming of
@@ -262,13 +272,18 @@ public sealed class Session : IInputSink
         if (_cfg.ShareClipboard)
             _clipboard.Start();
 
-        Log($"session started: id={_cfg.MachineId} name={_cfg.MachineName} port={_cfg.Port} hooks={installInputHooks} monitors={_myMonitors.Count}");
+        Log($"session started: version={BuildInfo.Version} id={_cfg.MachineId} name={_cfg.MachineName} port={_cfg.Port} hooks={installInputHooks} monitors={_myMonitors.Count}");
     }
 
     public void Stop()
     {
         try { _staleTimer?.Dispose(); } catch { }
         _staleTimer = null;
+        try { _parkEnforceTimer?.Dispose(); } catch { }
+        _parkEnforceTimer = null;
+        // v2.6.23: if we exit while driven, the system cursors are blanked —
+        // restore them so the user is never left without a cursor.
+        if (_cursorParked) { try { Native.RestoreSystemCursors(); } catch { } }
         try { _clipboard?.Stop(); } catch { }
         try { InputHooks.Uninstall(); } catch { }
         try
@@ -402,12 +417,28 @@ public sealed class Session : IInputSink
         {
             if (_controlledBy == 0 || _allMode) return false;
             Native.RECT d = Native.GetVirtualDesktopBounds();
+            // Phantom-position guard: a real cursor can never sit outside the
+            // desktop rect. Out-of-range coords here are drifted parked-cursor /
+            // forwarded-delta tracking samples, not a genuine edge push --
+            // reclaiming on them bounced focus straight back a half-second after
+            // every handoff (the dead-space / bounce-back-to-center bug). Only an
+            // in-bounds edge position may reclaim.
+            // v2.6.17b: the rect is EXCLUSIVE on right/bottom (rightmost pixel =
+            // d.right-1, cf. SelfTestTriggerHandoff / ArmHysteresisForLanding),
+            // so the first guard used x > d.right and let boundary artifacts at
+            // exactly (d.right, y) / (x, d.bottom) -- observed live as (1920,258)
+            // and (1348,1080) -- through. They reclaimed ~4 s after every
+            // handoff, stole focus back, and unpark showed the idle parked
+            // cursor at desktop center ("jump to center"). Reject >= instead:
+            // the inclusive truth is left..right-1, top..bottom-1.
+            if (x < d.left || x >= d.right || y < d.top || y >= d.bottom) return false;
             bool atEdge = x <= d.left + 1 || x >= d.right - 1 || y <= d.top + 1 || y >= d.bottom - 1;
             if (!atEdge) return false;
             // v2.6.2 reclaim guard: hold the physical-override reclaim off for
-            // 3 s on the side focus just exited, so the same push that carried
-            // focus away ("cursor goes part way, then snaps home", in a loop)
-            // doesn't instantly re-reclaim. Any OTHER edge reclaims immediately.
+            // 6 s (v2.6.17b; was 3 s -- too short for slow hand sweeps) on the
+            // side focus just exited, so the same push that carried focus away
+            // ("cursor goes part way, then snaps home", in a loop) doesn't
+            // instantly re-reclaim. Any OTHER edge reclaims immediately.
             NeighborSide edgeSide =
                 x >= d.right - 1 ? NeighborSide.Right :
                 x <= d.left + 1 ? NeighborSide.Left :
@@ -671,6 +702,31 @@ public sealed class Session : IInputSink
                 landX = Math.Clamp(landX, landMonRect.Left + LAND_BUFFER, landMonRect.Left + landMonRect.Width - LAND_BUFFER);
             if (landMonRect.Height > 2 * LAND_BUFFER)
                 landY = Math.Clamp(landY, landMonRect.Top + LAND_BUFFER, landMonRect.Top + landMonRect.Height - LAND_BUFFER);
+            // v2.6.15 dead-space snap: when the grant's landing monitor is
+            // -1/out-of-range the fallback above is the WHOLE virtual desktop,
+            // whose rect includes null regions under mismatched-height monitors
+            // (ripper's 600px/768px panels leave a void beneath them). A cursor
+            // landing there = "disappears into nomans-land / bounces back to
+            // center." Never leave it in the void: snap onto the nearest REAL
+            // monitor, keeping the landing buffer off its edges.
+            if (_myMonitors.Count > 0 && MonitorTopology.At(_myMonitors, landX, landY) is null)
+            {
+                MonitorRect bestMon = _myMonitors[0];
+                double bestD = double.MaxValue;
+                foreach (MonitorRect m in _myMonitors)
+                {
+                    int cx = Math.Clamp(landX, m.Left, m.Left + m.Width - 1);
+                    int cy = Math.Clamp(landY, m.Top, m.Top + m.Height - 1);
+                    double d = (double)(landX - cx) * (landX - cx) + (double)(landY - cy) * (landY - cy);
+                    if (d < bestD) { bestD = d; bestMon = m; }
+                }
+                landX = bestMon.Width > 2 * LAND_BUFFER
+                    ? Math.Clamp(landX, bestMon.Left + LAND_BUFFER, bestMon.Left + bestMon.Width - 1 - LAND_BUFFER)
+                    : Math.Clamp(landX, bestMon.Left, bestMon.Left + bestMon.Width - 1);
+                landY = bestMon.Height > 2 * LAND_BUFFER
+                    ? Math.Clamp(landY, bestMon.Top + LAND_BUFFER, bestMon.Top + bestMon.Height - 1 - LAND_BUFFER)
+                    : Math.Clamp(landY, bestMon.Top, bestMon.Top + bestMon.Height - 1);
+            }
             // SendInput absolute coords normalize over the WHOLE virtual
             // desktop, so convert the pixel landing spot back.
             Native.RECT vd = Native.GetVirtualDesktopBounds();
@@ -694,8 +750,14 @@ public sealed class Session : IInputSink
             // v2.6.10: arm the grant-back window against the granter (p.Src) —
             // see TryEdgeHandoff. Corner landings + forwarded-movement wobble
             // kept bouncing focus straight back ("the mouse won't cross").
+            // v2.6.19: 2 s -> 750 ms. The flat 2 s window blocked a deliberate
+            // immediate re-crossing ("why can't I leave ripper to the left" —
+            // live log: 20+ suppressed grant-backs while the user pushed left
+            // 67 px from their fresh landing). 750 ms still covers the historic
+            // 300-400 ms grant-back ping-pong with ~2x margin; the 48 px
+            // landing buffer + hysteresis + exit-side reclaim guard do the rest.
             _grantBackSourceId = p.Src;
-            _grantBackUntil = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + 2000;
+            _grantBackUntil = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + 750;
             _grantBackAnchorX = landX;
             _grantBackAnchorY = landY;
 
@@ -1097,7 +1159,7 @@ public sealed class Session : IInputSink
             dx, dy, x >= d.right - 1, x <= d.left + 1, y >= d.bottom - 1, y <= d.top + 1);
         if (side == null) return;
         NeighborSide s = side.Value;
-        if (s == _suppressSide) return; // hysteresis
+        if (s == _suppressSide) return; // hysteresis (RESTORED v2.6.21: removing this in 2.6.20 unleashed a boundary oscillation storm — see version notes)
 
         // Warp zone (v2.1): when this side has an enabled zone, the cursor may
         // only cross INSIDE the band; elsewhere the edge is a hard stop.
@@ -1122,21 +1184,13 @@ public sealed class Session : IInputSink
             return;
         }
 
-        // v2.6.10: post-landing grant-back window — never bounce focus straight
-        // back to the machine that just granted to me within 2s of landing,
-        // unless the cursor has traveled >200px from the landing point (proof
-        // the user moved away and is deliberately returning). Corner landings
-        // and forwarded-movement wobble made crossings feel like "the mouse
-        // won't cross at all" (land -> ~370ms -> grant-back).
+        // v2.6.10: post-landing grant-back window (RESTORED v2.6.21 — removing it
+        // in 2.6.20 unleashed the boundary oscillation storm; the window + the
+        // suppress hysteresis above are the damping that keeps a hand working at
+        // the ripper<->laptop boundary from ping-ponging focus every ~0.4s).
         long gbNowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
         if (neighbor.MachineId == _grantBackSourceId && gbNowMs < _grantBackUntil)
         {
-            // v2.6.11: FLAT window — no distance escape. The 200px escape fired
-            // on boundary oscillation (forwarded hand movement crosses 200px
-            // back and forth at the edge), cleared the window, and the re-grant
-            // rode through -> 300-400ms ping-pong ("109 won't let the mouse
-            // leave or enter"). Within the window the grant-back is ALWAYS
-            // suppressed; a deliberate return just waits out the 2s.
             Native.GetCursorPos(out Native.POINT gbPt);
             int gbDist = _grantBackAnchorX < 0
                 ? 0
@@ -1186,7 +1240,11 @@ public sealed class Session : IInputSink
         _suppressAnchorX = x;
         _suppressAnchorY = y;
         _reclaimGuardSide = s;
-        _reclaimGuardUntil = now + 3000;
+        // v2.6.17b: 3 s -> 6 s. Observed tail-crossing reclaims (the hand keeps
+        // moving the source machine after the crossing; the hidden tracked
+        // cursor drifts into MY edge) landed ~3.6 s after the handoff -- just
+        // past the old guard -- stealing focus back and yanking the cursor.
+        _reclaimGuardUntil = now + 6000;
 
         // If I'm currently driven by someone, they must stop (and park).
         if (_controlledBy != 0)
@@ -1278,7 +1336,10 @@ public sealed class Session : IInputSink
             _suppressAnchorX = pt.x;
             _suppressAnchorY = pt.y;
             _reclaimGuardSide = side;
-            _reclaimGuardUntil = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + 3000;
+            // v2.6.19: 3 s -> 6 s — consistency with TryEdgeHandoff (v2.6.18):
+            // tail-crossing drift (the hand keeps moving the source machine)
+            // applies to chained handoffs too; observed live at +3.6 s.
+            _reclaimGuardUntil = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + 6000;
             // v2.6.11: the grant-back window must guard the chain path too —
             // the .109 ping-pong rode "chained edge handoff: granting focus
             // onward" straight past the TryEdgeHandoff-only guard.
@@ -1645,6 +1706,28 @@ public sealed class Session : IInputSink
     // Cursor parking
     // ------------------------------------------------------------------
 
+    /// <summary>v2.6.22: timer tick — keep the parked cursor hidden while this
+    /// machine is driven. No-ops (cheap) whenever the cursor is legitimately
+    /// visible (Owner / ALL mode / kill switch). Never throws: a debug helper
+    /// must not be able to crash the session.</summary>
+    private void EnforceCursorParked()
+    {
+        try
+        {
+            // Cheap, drift-free re-assert while parked. The REAL hide is the
+            // system-cursor blanking done in ParkCursor (persists until unpark);
+            // this just re-applies the ShowCursor counter in any context that
+            // still honours it. Check+act under one lock hold so it can never
+            // re-hide after UnparkCursor has shown the cursor.
+            lock (_stateLock)
+            {
+                if (_cursorParked && _inputControlEnabled)
+                    InputHooks.EnsureCursorHidden();
+            }
+        }
+        catch { /* enforcement must never break the session */ }
+    }
+
     private void ParkCursorLocked()
     {
         if (_cursorParked) return;
@@ -1674,15 +1757,18 @@ public sealed class Session : IInputSink
 
     private void ArmHysteresisForLanding(int landX, int landY)
     {
-        // 24px arm zone (v2.6.1): landing ratios inset the cursor ~8-15px from
-        // the edge, so a 2px zone never armed and a chained cursor instantly
-        // re-crossed back (reclaim/grant ping-pong at boundaries). The clear
-        // threshold (64px inward) still bounds the hysteresis.
+        // v2.6.22: the arm zone MUST cover the landing buffer. LAND_BUFFER
+        // (v2.6.13) parks the cursor 48px inside the landing edge, but this
+        // zone was still 24px (v2.6.1, when landings inset only ~8-15px) — so
+        // it NEVER armed on a real landing and the cursor was free to re-cross
+        // the same edge ~1s later (the ripper<->gateway grant/take-back fight).
+        // 56px > 48px buffer re-arms the suppressor; the 64px-inward clear
+        // threshold still bounds it, so a deliberate move back still works.
         Native.RECT d = Native.GetVirtualDesktopBounds();
-        if (landX <= d.left + 24) { _suppressSide = NeighborSide.Left; }
-        else if (landX >= d.right - 24) { _suppressSide = NeighborSide.Right; }
-        else if (landY <= d.top + 24) { _suppressSide = NeighborSide.Up; }
-        else if (landY >= d.bottom - 24) { _suppressSide = NeighborSide.Down; }
+        if (landX <= d.left + 56) { _suppressSide = NeighborSide.Left; }
+        else if (landX >= d.right - 56) { _suppressSide = NeighborSide.Right; }
+        else if (landY <= d.top + 56) { _suppressSide = NeighborSide.Up; }
+        else if (landY >= d.bottom - 56) { _suppressSide = NeighborSide.Down; }
         else _suppressSide = (NeighborSide)(-1);
         _suppressAnchorX = landX;
         _suppressAnchorY = landY;

@@ -15,6 +15,12 @@ internal static class Program
         if (args.Length >= 4 && args[0].Equals("--rollover", StringComparison.OrdinalIgnoreCase))
             return HotRollover.RunChild(args);
 
+        // Headless restart child (v2.6.14): wait for the old instance to exit,
+        // then relaunch the SAME exe. Spawned by the agent's `restart` method;
+        // fully headless - no GUI, no mutex, no config.
+        if (args.Length >= 2 && args[0].Equals("--restart", StringComparison.OrdinalIgnoreCase))
+            return HotRollover.RunRestartChild(args);
+
         // Headless end-to-end test (two sessions on loopback). See SelfTest.cs.
         if (args.Any(a => a.Equals("--selftest", StringComparison.OrdinalIgnoreCase)))
             return SelfTest.Run();

@@ -484,8 +484,9 @@ public sealed class TrayApp : ApplicationContext
                 if (s.State == Net.LinkState.Connected) links++;
             }
         }
-        _statusItem.Text = $"{status}  [{links}/{total} links]";
-        _tray.Text = $"OpenBorders — {status}";
+        string ver = "v" + BuildInfo.VersionShort;
+        _statusItem.Text = $"{status}  [{links}/{total} links]  {ver}";
+        _tray.Text = $"OpenBorders {ver} — {status}";
 
         // Per-neighbor switch menu enablement.
         foreach (ToolStripMenuItem top in _switchMenu.DropDownItems)

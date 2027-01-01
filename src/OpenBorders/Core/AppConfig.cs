@@ -143,6 +143,11 @@ public sealed class AppConfig
     /// <summary>Shared token for brain auth. Generated on first enable in Setup.
     /// Empty = the endpoint fails closed and refuses to start.</summary>
     public string BrainToken { get; set; } = "";
+    /// <summary>Require token auth on the brain endpoint. Default OFF (open
+    /// access) so local orchestration needs no token; the brain binds loopback
+    /// unless BrainBind says otherwise, so open access stays machine-local. Set
+    /// true to force token auth (an empty BrainToken then fails closed, as before).</summary>
+    public bool BrainAuthEnabled { get; set; } = false;
     /// <summary>Brain bind address. Default loopback - the brain can drive the
     /// whole grid, so LAN exposure (a specific local IP) must be deliberate.</summary>
     public string BrainBind { get; set; } = "127.0.0.1";

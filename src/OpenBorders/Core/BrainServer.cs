@@ -141,12 +141,16 @@ public sealed class BrainServer : IDisposable
     public void Start()
     {
         if (Running) return;
-        // Fail closed: an empty brain token would authenticate everyone.
-        if (string.IsNullOrEmpty(_cfg.BrainToken))
+        // Auth gate: with BrainAuthEnabled the endpoint fails closed on an empty
+        // token (an empty token would authenticate everyone). With auth OFF the
+        // endpoint is deliberately open (loopback-bound) and needs no token.
+        if (_cfg.BrainAuthEnabled && string.IsNullOrEmpty(_cfg.BrainToken))
         {
             StatusMessage?.Invoke("brain mode: no token configured - endpoint not started");
             return;
         }
+        if (!_cfg.BrainAuthEnabled)
+            StatusMessage?.Invoke("brain mode: auth DISABLED - open access (no token required)");
         // Empty/invalid bind => loopback. The brain can drive the whole grid;
         // LAN exposure must be deliberate (BrainBind = a specific local IP).
         if (!IPAddress.TryParse(_cfg.BrainBind, out IPAddress? bind)) bind = IPAddress.Loopback;
@@ -222,23 +226,33 @@ public sealed class BrainServer : IDisposable
                 using var writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, leaveOpen: true)
                 { AutoFlush = true };
 
-                // First line must be auth; everything after is calls.
+                // First line must be auth; everything after is calls. When
+                // BrainAuthEnabled is off the endpoint is open: consume the first
+                // line (obctl and every client sends an auth line) WITHOUT
+                // validating a token, then proceed.
                 string? first = reader.ReadLine();
                 if (first == null || !Running) return;
 
-                string token = "";
-                try { token = JsonNode.Parse(first)?["token"]?.GetValue<string>() ?? ""; }
-                catch { }
-
-                byte[] a = SHA256.HashData(Encoding.UTF8.GetBytes(token));
-                byte[] b = SHA256.HashData(Encoding.UTF8.GetBytes(_cfg.BrainToken));
-                if (!CryptographicOperations.FixedTimeEquals(a, b))
+                if (_cfg.BrainAuthEnabled)
                 {
-                    Audit(conn, "auth", "", false, "auth failed", 0);
-                    writer.WriteLine("{\"ok\":false,\"error\":\"auth failed\"}");
-                    return;
+                    string token = "";
+                    try { token = JsonNode.Parse(first)?["token"]?.GetValue<string>() ?? ""; }
+                    catch { }
+
+                    byte[] a = SHA256.HashData(Encoding.UTF8.GetBytes(token));
+                    byte[] b = SHA256.HashData(Encoding.UTF8.GetBytes(_cfg.BrainToken));
+                    if (!CryptographicOperations.FixedTimeEquals(a, b))
+                    {
+                        Audit(conn, "auth", "", false, "auth failed", 0);
+                        writer.WriteLine("{\"ok\":false,\"error\":\"auth failed\"}");
+                        return;
+                    }
+                    Audit(conn, "auth", "", true, "", 0);
                 }
-                Audit(conn, "auth", "", true, "", 0);
+                else
+                {
+                    Audit(conn, "auth", "", true, "open (brain auth disabled)", 0);
+                }
 
                 writer.WriteLine(JsonSerializer.Serialize(new JsonObject
                 {

@@ -451,6 +451,8 @@ public sealed class AgentServer : IDisposable
 
             case "update":
                 return UpdateMethod(args, ref error);
+            case "restart":
+                return RestartMethod(args, ref error);
 
             default:
                 error = "unknown method: " + method;
@@ -511,6 +513,34 @@ public sealed class AgentServer : IDisposable
             Environment.Exit(0);
         });
         return new { rollover_scheduled = true, child = childPid, staged, sha256 = sha, size, target = exe, current_version = Version };
+    }
+
+    /// <summary>Restart (v2.6.14): cleanly stop and relaunch THIS machine's
+    /// OpenBorders instance — the operational self-restart freefall orchestration
+    /// needs (no download, no exe replacement). Spawns the detached --restart
+    /// child, answers, then exits so the child waits for this pid and relaunches
+    /// the same exe. Requires confirm:true (it stops the app). Deliberately NOT
+    /// dry-run gated — it is an ops toggle (like set_input_control), and a restart
+    /// is self-healing (the app comes straight back), so orchestration can always
+    /// reach it without flipping the dry-run lock first.</summary>
+    private object? RestartMethod(JsonNode? args, ref string? error)
+    {
+        error = null;
+        bool confirm = false;
+        try { confirm = args?["confirm"]?.GetValue<bool>() ?? false; } catch { }
+        if (!confirm) { error = "restart requires confirm:true - this stops and relaunches the running app"; return null; }
+
+        string childPid = HotRollover.SpawnRestartChild(Environment.ProcessId);
+        // Answer first (the caller gets its ack), then go down so the child can
+        // take over and relaunch. The mesh peer sees the link drop; the grid
+        // re-links when the new instance starts.
+        Task.Run(async () =>
+        {
+            await Task.Delay(900);
+            HotRollover.Log("parent exiting for restart (child=" + childPid + ")");
+            Environment.Exit(0);
+        });
+        return new { restart_scheduled = true, child = childPid, current_version = Version };
     }
 
     private List<MonitorRect> SafeMonitors()
@@ -627,9 +657,27 @@ public sealed class AgentServer : IDisposable
         }
 
         var vd = VirtualBounds(mons);
-        int nx = ClampNorm(ax, vd.left, vd.right - vd.left);
-        int ny = ClampNorm(ay, vd.top, vd.bottom - vd.top);
-        Injector.MoveAbsolute(nx, ny);
+        // physical=true injects WITHOUT the echo marker so the local edge hook sees the
+        // move as real input -- this is what lets freefall simulate a mouse crossing an
+        // edge and trigger a genuine handoff (the default marked move is hook-invisible).
+        bool physical = GetInt(args, "physical", 0) != 0;
+        int nx, ny;
+        if (physical)
+        {
+            // Exact-pixel normalization: map the target so the true edge lands on 0/65535.
+            // The default ClampNorm undershoots the last pixel by 1 and never crosses.
+            int w = vd.right - vd.left, h = vd.bottom - vd.top;
+            nx = w > 1 ? (int)((long)(ax - vd.left) * 65535 / (w - 1)) : 0;
+            ny = h > 1 ? (int)((long)(ay - vd.top) * 65535 / (h - 1)) : 0;
+            nx = Math.Clamp(nx, 0, 65535); ny = Math.Clamp(ny, 0, 65535);
+            Injector.MoveAbsoluteUnmarked(nx, ny);
+        }
+        else
+        {
+            nx = ClampNorm(ax, vd.left, vd.right - vd.left);
+            ny = ClampNorm(ay, vd.top, vd.bottom - vd.top);
+            Injector.MoveAbsolute(nx, ny);
+        }
         Thread.Sleep(20);
 
         if (!click)

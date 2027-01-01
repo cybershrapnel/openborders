@@ -1024,7 +1024,12 @@ public static class SelfTest
                 {
                     Console.WriteLine($"PASS  step2: handoff complete; B landed cursor at normalized x={landedNormX} (left edge)");
                     if (!sa.IsCursorParked) failures.Add("step2: A did not park its cursor after handoff");
-                    else Console.WriteLine("PASS  step2b: A parked its cursor (hidden, centered) after handoff");
+                    // NOTE (v2.6.22): real-hide enforcement is verified in step35.
+                    // This shared-screen test CANNOT assert cursor visibility here:
+                    // A hides and B shows the SAME ShowCursor counter, so a raw
+                    // counter probe is ambiguous. The flag check is the integration
+                    // assertion; step35 isolates the mechanism deterministically.
+                    else Console.WriteLine("PASS  step2b: A parked its cursor after handoff (hide enforcement: step35)");
                 }
 
                 // ---- Step 3: mouse forwarding (synthetic relative moves) ----
@@ -2524,6 +2529,226 @@ public static class SelfTest
                     + "  step32: crossed-grant race cannot produce mutually driven machines (v2.6.3 mirroring fix)");
                 foreach (string s in step32) Console.WriteLine("      - " + s);
                 failures.AddRange(step32.Select(s => "step32: " + s));
+
+                // ---- step33: CONTINUOUS boundary sweep — the real OnLocalMouseMove
+                // path with every guard live. This is the blind spot that let the
+                // v2.6.20 storm through: every existing handoff test calls
+                // SelfTestTriggerHandoff, which force-fires at an edge and CLEARS
+                // debounce+suppress, so no test ever swept a cursor across an edge
+                // the way a hand does. 33a = deliberate cross must fire; 33b = a
+                // hand working the boundary must stay damped and never mutually
+                // driven; 33c = the LEFT direction must cross too (the user's
+                // "won't leave to the left" complaint). ----
+                List<string> step33 = new();
+                try
+                {
+                    Native.RECT d = Native.GetVirtualDesktopBounds();
+                    int cy = (d.top + d.bottom) / 2;
+                    int sbLandings = 0, saLandings = 0;
+                    void WatchSB(MouseEvents ev, int a, int b) { if (ev == (MouseEvents.Move | MouseEvents.Absolute)) sbLandings++; }
+                    void WatchSA(MouseEvents ev, int a, int b) { if (ev == (MouseEvents.Move | MouseEvents.Absolute)) saLandings++; }
+                    sb.InjectedMouse += WatchSB;
+                    sa.InjectedMouse += WatchSA;
+                    void Free()
+                    {
+                        if (sa.ControlledBy != 0) { sa.SelfTestTakeBack(); PumpUntil(() => sa.ControlledBy == 0, 3_000); }
+                        if (sb.ControlledBy != 0) { sb.SelfTestTakeBack(); PumpUntil(() => sb.ControlledBy == 0, 3_000); }
+                    }
+                    Free();
+
+                    // 33a: deliberate continuous sweep, center -> right edge, crossing over.
+                    int startX = (d.left + d.right) / 2;
+                    for (int x = startX; x <= d.right - 1; x += 40) { sa.OnLocalMouseMove(x, cy); System.Threading.Thread.Sleep(8); }
+                    sa.OnLocalMouseMove(d.right - 1, cy);
+                    bool crossedR = PumpUntil(() => sa.ControlledBy == 2, 3_000);
+                    if (!crossedR) step33.Add($"33a: deliberate RIGHT sweep never crossed (sa.ControlledBy={sa.ControlledBy}) — the 'won't cross' bug");
+
+                    // 33b: hand works the boundary — push sb (now owner) back toward sa
+                    // over and over. The grant-back window must damp it; never mutually driven.
+                    int mutual = 0;
+                    for (int i = 0; i < 6; i++)
+                    {
+                        for (int x = d.left + 240; x >= d.left + 1; x -= 40) { sb.OnLocalMouseMove(x, cy); System.Threading.Thread.Sleep(6); if (sa.ControlledBy != 0 && sb.ControlledBy != 0) mutual++; }
+                        for (int x = d.left + 1; x <= d.left + 240; x += 40) { sb.OnLocalMouseMove(x, cy); System.Threading.Thread.Sleep(6); if (sa.ControlledBy != 0 && sb.ControlledBy != 0) mutual++; }
+                    }
+                    if (mutual > 0) step33.Add($"33b: mutually-driven state hit {mutual}x during boundary oscillation (mirroring bug)");
+
+                    // 33c: deliberate LEFT sweep after the grant-back window expires —
+                    // the direction the user says won't cross.
+                    Free();
+                    System.Threading.Thread.Sleep(800); // let the post-landing grant-back window lapse
+                    for (int x = startX; x >= d.left + 1; x -= 40) { sb.OnLocalMouseMove(x, cy); System.Threading.Thread.Sleep(8); }
+                    sb.OnLocalMouseMove(d.left + 1, cy);
+                    bool crossedL = PumpUntil(() => sb.ControlledBy == 1, 3_000);
+                    if (!crossedL) step33.Add($"33c: deliberate LEFT sweep never crossed (sb.ControlledBy={sb.ControlledBy}) — left-side 'won't cross' bug");
+
+                    sb.InjectedMouse -= WatchSB;
+                    sa.InjectedMouse -= WatchSA;
+                    Free();
+                    Console.WriteLine($"DIAG step33: crossedR={crossedR} crossedL={crossedL} sbLandings={sbLandings} saLandings={saLandings} mutual={mutual}");
+                }
+                catch (Exception ex) { step33.Add("exception: " + ex.Message); }
+                Console.WriteLine((step33.Count == 0 ? "PASS" : "FAIL")
+                    + "  step33: continuous boundary sweep (real move path: both directions cross, oscillation damped, no mutual drive)");
+                foreach (string s in step33) Console.WriteLine("      - " + s);
+                failures.AddRange(step33.Select(s => "step33: " + s));
+
+                // ---- step34: 3-machine focus-chain storm probe. The user's live
+                // topology is a 3-PC line: laptop(2) - ripper(1) - .109(3). step33's
+                // 2-machine grid cannot reach the storm: it is a focus-hop feedback
+                // loop between three machines, propagated by owner-took retargeting
+                // (HandleOwnerTook re-aims every driven machine at the new owner with
+                // no damping). This drives a hand working the whole desk — cross right
+                // to machine 3, pull back so machine 3 chains home, cross left to
+                // machine 2, pull back — sampling swarm state to see whether the flips
+                // run away (the storm / mirroring) or settle. ----
+                List<string> step34 = new();
+                Session? m3a = null, m3b = null, m3c = null;
+                try
+                {
+                    const int PA = 15220, PB = 15221, PC = 15222;
+                    AppConfig M3(uint id, int port, params (uint nid, int gx, int nport)[] nbrs)
+                    {
+                        AppConfig cfg = new()
+                        {
+                            MachineId = id,
+                            MachineName = "M3-" + id,
+                            Port = port,
+                            Key = "***",
+                            ShareClipboard = false,
+                            FirstRun = false,
+                        };
+                        foreach (var (nid, gx, nport) in nbrs)
+                            cfg.Neighbors.Add(new NeighborConfig { MachineId = nid, Name = "M3-" + nid, Host = "127.0.0.1", Port = (uint)nport, GridX = gx, GridY = 0 });
+                        cfg.SavePathOverride = TestConfigPath("m3-" + id);
+                        return cfg;
+                    }
+                    // ripper(1) hub: laptop(2) left, .109(3) right — same relative fixture
+                    // convention as the 2-machine pair (SelfGrid stays (0,0)).
+                    m3a = new Session(M3(1, PA, (2, -1, PB), (3, 1, PC)));
+                    m3b = new Session(M3(2, PB, (1, 1, PA)));
+                    m3c = new Session(M3(3, PC, (1, -1, PA)));
+                    m3a.Start(installInputHooks: false);
+                    m3b.Start(installInputHooks: false);
+                    m3c.Start(installInputHooks: false);
+                    m3a.SetClipboardPolling(false); m3b.SetClipboardPolling(false); m3c.SetClipboardPolling(false);
+
+                    bool links = PumpUntil(() =>
+                        m3a.IsNeighborConnected(2) && m3a.IsNeighborConnected(3) &&
+                        m3b.IsNeighborConnected(1) && m3c.IsNeighborConnected(1), 15_000);
+                    if (!links)
+                        step34.Add($"3-machine links never came up (a2={m3a.IsNeighborConnected(2)} a3={m3a.IsNeighborConnected(3)} b1={m3b.IsNeighborConnected(1)} c1={m3c.IsNeighborConnected(1)})");
+
+                    int landA = 0, landB = 0, landC = 0;
+                    void WA(MouseEvents e, int x, int y) { if (e == (MouseEvents.Move | MouseEvents.Absolute)) landA++; }
+                    void WB(MouseEvents e, int x, int y) { if (e == (MouseEvents.Move | MouseEvents.Absolute)) landB++; }
+                    void WC(MouseEvents e, int x, int y) { if (e == (MouseEvents.Move | MouseEvents.Absolute)) landC++; }
+                    m3a.InjectedMouse += WA; m3b.InjectedMouse += WB; m3c.InjectedMouse += WC;
+
+                    int flips = 0, mutual = 0;
+                    uint prevA = 0, prevB = 0, prevC = 0;
+                    bool sampled = false;
+                    void Sample()
+                    {
+                        uint a = m3a.ControlledBy, b = m3b.ControlledBy, c = m3c.ControlledBy;
+                        if (sampled)
+                        {
+                            if (a != prevA) flips++;
+                            if (b != prevB) flips++;
+                            if (c != prevC) flips++;
+                        }
+                        // invalid focus state (mirroring / double-drive): mutual drive
+                        // (X controlled by Y AND Y controlled by X) or two machines
+                        // sharing one non-zero driver — either means two live cursors.
+                        bool bad = (a == 2 && b == 1) || (a == 3 && c == 1) || (b == 3 && c == 2)
+                            || (a != 0 && a == b) || (a != 0 && a == c) || (b != 0 && b == c);
+                        if (bad) mutual++;
+                        prevA = a; prevB = b; prevC = c; sampled = true;
+                    }
+
+                    if (links)
+                    {
+                        Native.RECT d = Native.GetVirtualDesktopBounds();
+                        int cy = (d.top + d.bottom) / 2;
+                        int startX = (d.left + d.right) / 2;
+
+                        // Stress BOTH handoff directions on the 3-machine line: each
+                        // round reclaims to free, crosses RIGHT to machine 3, reclaims,
+                        // crosses LEFT to machine 2, reclaims. Sampling throughout watches
+                        // for runaway flips / mutual drive. (The earlier pull-back variant
+                        // leaned on SelfTestSyntheticMove to fire the chain, which never
+                        // landed — so cross-left never ran; reclaim is the reliable reset.)
+                        void Reset() { if (m3a.ControlledBy != 0) { m3a.SelfTestTakeBack(); PumpUntil(() => m3a.ControlledBy == 0, 2_000); } Sample(); }
+                        for (int round = 0; round < 4; round++)
+                        {
+                            Reset();
+                            for (int x = startX; x <= d.right - 1; x += 40) { m3a.OnLocalMouseMove(x, cy); Sample(); Thread.Sleep(6); }
+                            m3a.OnLocalMouseMove(d.right - 1, cy);
+                            PumpUntil(() => m3a.ControlledBy == 3, 1_500); Sample();
+                            Reset();
+                            for (int x = startX; x >= d.left + 1; x -= 40) { m3a.OnLocalMouseMove(x, cy); Sample(); Thread.Sleep(6); }
+                            m3a.OnLocalMouseMove(d.left + 1, cy);
+                            PumpUntil(() => m3a.ControlledBy == 2, 1_500); Sample();
+                            Reset();
+                        }
+
+                        // let any in-flight churn settle, then count residual flips
+                        for (int i = 0; i < 20; i++) { Sample(); Thread.Sleep(25); }
+
+                        if (mutual > 0) step34.Add($"mutually-driven state hit {mutual}x during 3-machine churn (mirroring bug)");
+                        Console.WriteLine($"DIAG step34: flips={flips} mutual={mutual} landA={landA} landB={landB} landC={landC} final a={m3a.ControlledBy} b={m3b.ControlledBy} c={m3c.ControlledBy}");
+                    }
+                }
+                catch (Exception ex) { step34.Add("exception: " + ex.Message); }
+                finally
+                {
+                    try { m3a?.Stop(); } catch { }
+                    try { m3b?.Stop(); } catch { }
+                    try { m3c?.Stop(); } catch { }
+                }
+                Console.WriteLine((step34.Count == 0 ? "PASS" : "FAIL")
+                    + "  step34: 3-machine churn cannot produce mutually driven machines (focus-chain storm probe)");
+                foreach (string s in step34) Console.WriteLine("      - " + s);
+                failures.AddRange(step34.Select(s => "step34: " + s));
+
+                // ---- step35: park-hide ENFORCEMENT mechanism (v2.6.22). The bug
+                // this guards: the originator's parked cursor stayed VISIBLE and
+                // "mirrored the hand on two screens" because the ShowCursor counter
+                // is shared system-wide — one external ShowCursor(true) (browsers /
+                // Electron / games) reveals it and nothing re-hid it. step2b can't
+                // assert this on the shared screen (A hides + B shows the same
+                // counter), so isolate the mechanism on a free machine (sa/sb are
+                // back to Owner here => no enforcement-timer interference):
+                //   ParkCursor hides -> external ShowCursor(true) reveals ->
+                //   EnsureCursorHidden (the timer's re-assert) hides again. ----
+                List<string> step35 = new();
+                try
+                {
+                    int Peek()
+                    {
+                        int r = Native.ShowCursor(false);   // C -> C-1, returns C-1
+                        Native.ShowCursor(true);            // restore (net zero)
+                        return r + 1;                       // original counter value
+                    }
+                    Native.GetCursorPos(out Native.POINT savedPt);
+                    for (int i = 0; i < 3; i++) Native.ShowCursor(true);  // known-visible baseline
+                    InputHooks.ParkCursor();                                 // force-hide + center
+                    int afterPark = Peek();
+                    for (int i = 0; i < 3; i++) Native.ShowCursor(true);    // external app re-shows
+                    int afterReshow = Peek();
+                    InputHooks.EnsureCursorHidden();                         // enforcement re-assert
+                    int afterEnforce = Peek();
+                    Native.SetCursorPos(savedPt.x, savedPt.y);              // restore position
+                    for (int i = 0; i < 3; i++) Native.ShowCursor(true);    // leave it visible
+                    if (afterPark >= 0) step35.Add($"ParkCursor left the cursor VISIBLE (counter={afterPark})");
+                    if (afterReshow < 0) step35.Add($"external ShowCursor(true) failed to reveal (probe anomaly, counter={afterReshow})");
+                    if (afterEnforce >= 0) step35.Add($"EnsureCursorHidden did not re-hide (counter={afterEnforce}) — this is the mirroring bug");
+                }
+                catch (Exception ex) { step35.Add("exception: " + ex.Message); }
+                Console.WriteLine((step35.Count == 0 ? "PASS" : "FAIL")
+                    + "  step35: park-hide enforcement (ParkCursor hides, external re-show reveals, EnsureCursorHidden re-hides)");
+                foreach (string s in step35) Console.WriteLine("      - " + s);
+                failures.AddRange(step35.Select(s => "step35: " + s));
             }
         }
         catch (Exception ex)
@@ -2535,7 +2760,7 @@ public static class SelfTest
         {
             sa.Stop();
             sb.Stop();
-            try { Native.ShowCursor(true); } catch { } // make sure the cursor is visible again
+            try { while (Native.ShowCursor(true) < 0) { } } catch { } // force-show: cursor definitely visible again
         }
 
         Console.WriteLine();

@@ -134,10 +134,11 @@ public sealed class MainForm : Form
         IReadOnlyList<NeighborStatus> st = sess?.GetNeighborStatuses() ?? Array.Empty<NeighborStatus>();
         _matrix.UpdateStates(st);
         int links = st.Count(x => x.State == LinkState.Connected);
-        _status.Text = st.Count == 0
+        string ver = " · v" + BuildInfo.VersionShort; // always show the running build — updates are verified by eye
+        _status.Text = (st.Count == 0
             ? "No neighbors yet — pair your first PC"
             : $"{links}/{st.Count} links up · {_monitors.Count} monitor{(_monitors.Count == 1 ? "" : "s")}"
-              + (sess != null ? $" · {sess.GetStatusString()}" : "");
+                + (sess != null ? $" · {sess.GetStatusString()}" : "")) + ver;
     }
 
     /// <summary>Push the reloaded config in after the tray restarted the session.</summary>

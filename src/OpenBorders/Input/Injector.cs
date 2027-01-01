@@ -75,6 +75,23 @@ public static class Injector
         return Send(buf) == 1;
     }
 
+    /// <summary>Unmarked absolute move: identical to <see cref="MoveAbsolute"/> but
+    /// does NOT stamp the echo-prevention marker, so the local edge hook treats it as
+    /// real user input. The freefall agent uses this to simulate a physical mouse
+    /// crossing an edge (the marked MoveAbsolute is deliberately invisible to the hook,
+    /// which is why agent moves alone can never trigger a handoff).</summary>
+    public static bool MoveAbsoluteUnmarked(int normX, int normY)
+    {
+        byte[] buf = new byte[INPUT_SIZE_X64];
+        WriteU32(buf, OffType, Native.InputMouse);
+        WriteU32(buf, OffMiDx, unchecked((uint)normX));
+        WriteU32(buf, OffMiDy, unchecked((uint)normY));
+        WriteU32(buf, OffMiMouseData, 0);
+        WriteU32(buf, OffMiFlags, Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_ABSOLUTE | Native.MOUSEEVENTF_VIRTUALDESK);
+        WriteU64(buf, OffMiExtra, 0); // no marker -> hook processes as real input
+        return Send(buf) == 1;
+    }
+
     /// <summary>Button down/up. wheelDelta applies to wheel events only.</summary>
     public static bool Button(uint flags, int wheelDelta = 0)
     {

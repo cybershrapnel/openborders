@@ -266,4 +266,82 @@ internal static class HotRollover
             return 1;
         }
     }
+
+    /// <summary>Spawn the detached restart child (this same exe, headless
+    /// --restart mode). Returns the child's pid as a string.</summary>
+    internal static string SpawnRestartChild(int pid, int forceAfterSeconds = 30)
+    {
+        string exe = Environment.ProcessPath
+            ?? Process.GetCurrentProcess().MainModule?.FileName
+            ?? throw new InvalidOperationException("cannot determine the current executable path");
+        string args = "--restart " + pid + " --force-after " + forceAfterSeconds;
+        var psi = new ProcessStartInfo(exe, args)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = Path.GetDirectoryName(exe) ?? StageDir,
+        };
+        using Process? p = Process.Start(psi);
+        if (p == null) throw new InvalidOperationException("restart child failed to start");
+        Log("spawned restart child pid=" + p.Id + " args=" + args);
+        return p.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Child mode — runs INSTEAD of the app (dispatched from
+    /// Program.cs before any GUI/mutex/config). Waits for the old instance to
+    /// exit (bounded, then force-kill), then relaunches the SAME exe. No
+    /// download, no replacement — a pure restart.</summary>
+    internal static int RunRestartChild(string[] args)
+    {
+        // args: --restart <pid> [--force-after N]
+        try
+        {
+            int pid = int.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture);
+            int forceAfter = 30;
+            for (int i = 2; i < args.Length - 1; i++)
+                if (args[i].Equals("--force-after", StringComparison.OrdinalIgnoreCase))
+                    int.TryParse(args[i + 1], out forceAfter);
+
+            string exe = Environment.ProcessPath
+                ?? Process.GetCurrentProcess().MainModule?.FileName
+                ?? throw new InvalidOperationException("cannot determine the current executable path");
+            Log("restart child start: waiting_pid=" + pid + " exe=" + exe);
+
+            // 1. Wait for the old instance to exit; force-kill past the bound.
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed.TotalSeconds < forceAfter)
+            {
+                try { Process.GetProcessById(pid); }
+                catch (ArgumentException) { break; } // already gone
+                Thread.Sleep(250);
+            }
+            try
+            {
+                using Process? old = Process.GetProcessById(pid);
+                if (!old.HasExited)
+                {
+                    Log("force-killing stuck pid=" + pid);
+                    old.Kill(entireProcessTree: true);
+                    old.WaitForExit(5000);
+                }
+            }
+            catch (ArgumentException) { }
+
+            // 2. Relaunch the same exe (shell-exec: normal desktop/tray context).
+            Log("launching " + exe);
+            var lpsi = new ProcessStartInfo(exe)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(exe),
+            };
+            Process.Start(lpsi);
+            Log("restart relaunch ok");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Log("restart child fatal: " + ex);
+            return 1;
+        }
+    }
 }
