@@ -90,7 +90,10 @@ public sealed class AgentServer : IDisposable
     public void Start()
     {
         if (Running) return;
-        if (string.IsNullOrWhiteSpace(_cfg.AgentToken))
+        // v2.6.27: the token is only required when agent auth is enabled;
+        // open mode (AgentAuthEnabled=false, the testing default) runs the
+        // endpoint without one.
+        if (_cfg.AgentAuthEnabled && string.IsNullOrWhiteSpace(_cfg.AgentToken))
             throw new InvalidOperationException(
                 "agent token is not set - enable agent mode in Setup first");
 
@@ -116,7 +119,7 @@ public sealed class AgentServer : IDisposable
         accept.Start();
 
         StatusMessage?.Invoke(
-            $"agent mode listening on {bind}:{ListenPort} (token auth; audit log {AuditPath})");
+            $"agent mode listening on {bind}:{ListenPort} ({(_cfg.AgentAuthEnabled ? "token auth" : "AUTH DISABLED - open endpoint for testing")}; audit log {AuditPath})");
         if (_cfg.AgentPort > 0) TryOpenAgentFirewallPort();
     }
 
@@ -232,13 +235,18 @@ public sealed class AgentServer : IDisposable
                 try { token = JsonNode.Parse(first)?["token"]?.GetValue<string>() ?? ""; }
                 catch { }
 
-                byte[] a = SHA256.HashData(Encoding.UTF8.GetBytes(token));
-                byte[] b = SHA256.HashData(Encoding.UTF8.GetBytes(_cfg.AgentToken));
-                if (!CryptographicOperations.FixedTimeEquals(a, b))
+                // v2.6.27: open mode (AgentAuthEnabled=false) accepts any
+                // caller without a token - the testing posture the grid runs.
+                if (_cfg.AgentAuthEnabled)
                 {
-                    Audit(conn, "auth", "", false, "auth failed", 0);
-                    writer.WriteLine("{\"ok\":false,\"error\":\"auth failed\"}");
-                    return;
+                    byte[] a = SHA256.HashData(Encoding.UTF8.GetBytes(token));
+                    byte[] b = SHA256.HashData(Encoding.UTF8.GetBytes(_cfg.AgentToken));
+                    if (!CryptographicOperations.FixedTimeEquals(a, b))
+                    {
+                        Audit(conn, "auth", "", false, "auth failed", 0);
+                        writer.WriteLine("{\"ok\":false,\"error\":\"auth failed\"}");
+                        return;
+                    }
                 }
                 Audit(conn, "auth", "", true, "", 0);
 

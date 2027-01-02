@@ -155,6 +155,12 @@ public sealed class AppConfig
     /// encrypted mesh link (on link-up) so a peer's brain can route to our
     /// agent endpoint. OFF by default - explicit opt-in per machine.</summary>
     public bool AgentShareWithGrid { get; set; } = false;
+    /// <summary>Require a token on the agent endpoint (v2.6.27). FALSE
+    /// (default) = OPEN endpoint for testing: no token needed to connect,
+    /// route, or share creds, and credential shares flow even without
+    /// AgentShareWithGrid. TRUE = token auth as before. Brain auth has its
+    /// own switch (BrainAuthEnabled).</summary>
+    public bool AgentAuthEnabled { get; set; } = false;
     /// <summary>Static peer agent credentials (v2.5.1): operator-seeded
     /// routing entries so this machine's brain can reach a peer's agent
     /// endpoint WITHOUT the peer's share checkbox (e.g. a peer stuck on an

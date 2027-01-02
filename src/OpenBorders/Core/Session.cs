@@ -198,6 +198,13 @@ public sealed class Session : IInputSink
     /// scenarios (self-test) where no global hooks should be grabbed.</summary>
     public void Start(bool installInputHooks = true)
     {
+        // v2.6.26: defensive cursor restore on startup. SetSystemCursor blanking
+        // is session-wide and process-independent: if a previous session was
+        // killed while parked, EVERY cursor stays blanked until something
+        // restores it. Restore on launch so the user ALWAYS has a cursor.
+        // Idempotent + safe when not blanked; also drives the ShowCursor counter
+        // firmly positive (the park loop can leave it at/below zero).
+        try { Native.RestoreSystemCursors(); for (int i = 0; i < 64 && Native.ShowCursor(true) <= 0; i++) { } } catch { }
         _inputControlEnabled = _cfg.InputControlEnabled; // v2.6.5: kill-switch state survives restarts
         _myMonitors = MonitorTopology.GetLocalMonitors();
         _mesh = new Mesh(_cfg);
@@ -281,9 +288,10 @@ public sealed class Session : IInputSink
         _staleTimer = null;
         try { _parkEnforceTimer?.Dispose(); } catch { }
         _parkEnforceTimer = null;
-        // v2.6.23: if we exit while driven, the system cursors are blanked —
-        // restore them so the user is never left without a cursor.
-        if (_cursorParked) { try { Native.RestoreSystemCursors(); } catch { } }
+        // v2.6.26: ALWAYS restore cursors on exit (idempotent + safe). The old
+        // `if (_cursorParked)` guard could miss a desync — flag false while the
+        // cursors are actually blanked — stranding the user cursorless on exit.
+        try { Native.RestoreSystemCursors(); for (int i = 0; i < 64 && Native.ShowCursor(true) <= 0; i++) { } } catch { }
         try { _clipboard?.Stop(); } catch { }
         try { InputHooks.Uninstall(); } catch { }
         try
@@ -736,6 +744,11 @@ public sealed class Session : IInputSink
             // has its cursor HIDDEN — unpark before landing or focus arrives
             // on an invisible cursor ("cursor gone / visible on two screens").
             UnparkCursorLocked();
+            // v2.6.26: clean button/modifier state on the machine GAINING focus.
+            // A handoff can strand a button half-held (down landed natively on the
+            // old owner, its up forwarded after the flip); releasing here removes
+            // the "phantom right-click / context menu opens at the edge" symptom.
+            Injector.ReleaseAll();
             // v2.6.8: arm hysteresis BEFORE the landing move. MoveAbsolute fires
             // a hook move event that must NOT re-trigger a handoff on the landing
             // edge — the old order (move, then arm at the end) let the landing
@@ -929,13 +942,20 @@ public sealed class Session : IInputSink
     /// side; re-sent on every link-up. Never logged raw.</summary>
     internal void ShareAgentCredTo(uint peerId)
     {
-        if (!_cfg.AgentModeEnabled || !_cfg.AgentShareWithGrid) return;
-        if (string.IsNullOrEmpty(_cfg.AgentToken) || _cfg.AgentPort <= 0) return;
+        if (!_cfg.AgentModeEnabled) return;
+        // v2.6.27: in open mode (agent auth disabled) the share flows even
+        // without AgentShareWithGrid - address discovery keeps the grid
+        // routable with zero operator seeding, and the token may be empty
+        // (the open agent accepts any call).
+        bool open = !_cfg.AgentAuthEnabled;
+        if (!_cfg.AgentShareWithGrid && !open) return;
+        if (_cfg.AgentPort <= 0) return;
+        if (string.IsNullOrEmpty(_cfg.AgentToken) && !open) return;
         try
         {
             Packet p = Packet.Create(PacketType.AgentCred, _cfg.MachineId, peerId);
             p.PData = _cfg.AgentPort;
-            p.CredBytes = System.Text.Encoding.UTF8.GetBytes(_cfg.AgentToken);
+            p.CredBytes = System.Text.Encoding.UTF8.GetBytes(_cfg.AgentToken ?? "");
             _mesh?.SendTo(peerId, p);
             Log($"shared agent credentials with machine {peerId} (brain control)");
         }
@@ -947,9 +967,13 @@ public sealed class Session : IInputSink
     /// brain can route to it. Token never logged.</summary>
     private void HandleAgentCred(Packet p)
     {
-        if (p.CredBytes == null || p.CredBytes.Length == 0 || p.PData <= 0) return;
-        string token = System.Text.Encoding.UTF8.GetString(p.CredBytes);
-        if (string.IsNullOrEmpty(token)) return;
+        if (p.PData <= 0) return;
+        // v2.6.27: an empty token is acceptable when this machine's agent
+        // auth is disabled (open grid) - there is nothing to authenticate.
+        string token = (p.CredBytes == null || p.CredBytes.Length == 0)
+            ? ""
+            : System.Text.Encoding.UTF8.GetString(p.CredBytes);
+        if (string.IsNullOrEmpty(token) && _cfg.AgentAuthEnabled) return;
         string ip = "127.0.0.1";
         string name = "";
         var link = _mesh?.GetLink(p.Src);
@@ -965,6 +989,50 @@ public sealed class Session : IInputSink
         }
         _peerCreds[p.Src] = new PeerCred(name, ip, p.PData, token);
         Log($"machine {p.Src}" + (name.Length > 0 ? $" ({name})" : "") + " shared agent credentials (brain can route to it)");
+        // v2.6.27: persist the share for configured neighbors so routing
+        // survives link flaps and restarts (static entries are config-scoped
+        // and kept by the disconnect cleanup) - no operator re-seeding, ever.
+        try { PersistSharedPeerCred(p.Src, name, ip, p.PData, token); }
+        catch (Exception ex) { Log($"agent-cred persist failed: {ex.Message}"); }
+    }
+
+    /// <summary>v2.6.27: auto-persist an agent credential shared over the mesh
+    /// for a machine that is an explicitly configured neighbor. Static entries
+    /// are config-scoped: the disconnect cleanup keeps them and startup
+    /// re-injects them, so brain routing survives link loss and restarts with
+    /// zero operator action. Only paired neighbors are persisted - never a
+    /// random mesh peer.</summary>
+    private void PersistSharedPeerCred(uint peerId, string name, string ip, int port, string token)
+    {
+        bool neighbor = false;
+        foreach (NeighborConfig n in _cfg.Neighbors)
+            if (n.MachineId == peerId && n.IsConfigured) { neighbor = true; break; }
+        if (!neighbor) return;
+        StaticPeerAgent? existing = null;
+        foreach (StaticPeerAgent s in _cfg.StaticPeerAgents)
+            if (s != null && s.MachineId == peerId) { existing = s; break; }
+        if (existing != null)
+        {
+            if (string.Equals(existing.Ip, ip, StringComparison.OrdinalIgnoreCase)
+                && existing.Port == port && existing.Token == token) return;
+            existing.Ip = ip;
+            existing.Port = port;
+            existing.Token = token;
+            if (!string.IsNullOrEmpty(name)) existing.Name = name;
+        }
+        else
+        {
+            _cfg.StaticPeerAgents.Add(new StaticPeerAgent
+            {
+                MachineId = peerId,
+                Name = name ?? "",
+                Ip = ip,
+                Port = port,
+                Token = token,
+            });
+        }
+        _cfg.Save();
+        Log($"persisted agent credential for machine {peerId} as static peer (routing survives link loss)");
     }
 
     /// <summary>Inject operator-seeded static peer credentials (v2.5.1) into
@@ -977,7 +1045,10 @@ public sealed class Session : IInputSink
         foreach (StaticPeerAgent sp in cfg.StaticPeerAgents)
         {
             if (sp == null || sp.MachineId == 0 || sp.MachineId == cfg.MachineId) continue;
-            if (string.IsNullOrEmpty(sp.Token) || sp.Port <= 0) continue;
+            if (sp.Port <= 0) continue;
+            // v2.6.27: empty-token entries are valid in open mode (agent auth
+            // disabled) - the peer's open agent accepts any call.
+            if (string.IsNullOrEmpty(sp.Token) && cfg.AgentAuthEnabled) continue;
             store[sp.MachineId] = new PeerCred(sp.Name ?? "", sp.Ip ?? "", sp.Port, sp.Token);
             seeded.Add(sp.MachineId);
         }
@@ -1141,6 +1212,9 @@ public sealed class Session : IInputSink
     // Edge handoff (free machine -> neighbor)
     // ------------------------------------------------------------------
 
+    // v2.6.27: per-side wall-log throttle (see TryEdgeHandoff).
+    private readonly System.Collections.Generic.Dictionary<NeighborSide, DateTime> _lastWallLogUtc = new();
+
     private void TryEdgeHandoff(int x, int y, int lastX, int lastY)
     {
         if (!_inputControlEnabled) return; // v2.6.5 kill switch: no handoffs out
@@ -1180,7 +1254,14 @@ public sealed class Session : IInputSink
             // fleet oscillated (grant/reclaim every ~200ms). Exits only go to a
             // neighbor actually in that direction; everywhere else is a hard
             // stop, exactly like a real monitor wall.
-            Log($"edge handoff to {s}: no connected neighbor in that direction - hard stop (wall)");
+            // v2.6.27: rate-limit the wall log - a cursor resting on a
+            // no-neighbor edge hits this every hook tick (megabytes/hour).
+            DateTime lastWall = _lastWallLogUtc.TryGetValue(s, out DateTime lw) ? lw : DateTime.MinValue;
+            if ((DateTime.UtcNow - lastWall).TotalSeconds >= 2.0)
+            {
+                _lastWallLogUtc[s] = DateTime.UtcNow;
+                Log($"edge handoff to {s}: no connected neighbor in that direction - hard stop (wall)");
+            }
             return;
         }
 

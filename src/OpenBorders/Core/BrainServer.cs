@@ -626,6 +626,28 @@ public sealed class BrainServer : IDisposable
             { target = new PeerTarget(pid, c.Name, c.Ip, c.Port, c.Token, false); return true; }
         }
 
+        // v2.6.27: open-grid fallback. When this machine's agent auth is
+        // disabled, every swarm member runs an open agent - route to it from
+        // the roster address + default agent port even without a stored
+        // credential (there is nothing to authenticate against). Persisted
+        // static/shared creds remain the primary path; this only covers the
+        // window before a peer's first share lands.
+        if (!_cfg.AgentAuthEnabled && _session != null)
+        {
+            foreach (SwarmMember sm in _session.SwarmRoster)
+            {
+                if (sm.Id == _cfg.MachineId || string.IsNullOrEmpty(sm.Ip)) continue;
+                bool match = !byName
+                    ? sm.Id == id
+                    : (!string.IsNullOrEmpty(sm.Name) &&
+                       string.Equals(sm.Name, name, StringComparison.OrdinalIgnoreCase));
+                if (!match) continue;
+                int agentPort = _cfg.AgentPort > 0 ? _cfg.AgentPort : 15411;
+                target = new PeerTarget(sm.Id, sm.Name, sm.Ip, agentPort, "", false);
+                return true;
+            }
+        }
+
         error = byName
             ? $"machine '{name}' is not a known peer with agent credentials (check brain status)"
             : $"machine {id} is not a known peer with agent credentials (check brain status)";
@@ -637,7 +659,8 @@ public sealed class BrainServer : IDisposable
         error = "";
         if (!_cfg.AgentModeEnabled)
         { error = "this PC's agent endpoint is off - enable Agent mode in Setup for the brain to drive itself"; return false; }
-        if (string.IsNullOrEmpty(_cfg.AgentToken))
+        // v2.6.27: an empty token is fine in open mode (agent auth disabled).
+        if (string.IsNullOrEmpty(_cfg.AgentToken) && _cfg.AgentAuthEnabled)
         { error = "this PC's agent token is empty - enable Agent mode in Setup to generate one"; return false; }
         if (_cfg.AgentPort <= 0)
         { error = "this PC's agent port is not set"; return false; }
