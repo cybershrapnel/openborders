@@ -110,11 +110,15 @@ public sealed class Session : IInputSink
     private int _lastLocalX = -1, _lastLocalY = -1;       // free-mode move tracking
     private NeighborSide _suppressSide = (NeighborSide)(-1); // hysteresis after landing
     private int _suppressAnchorX, _suppressAnchorY;
-    // v2.6.2 post-handoff reclaim guard: the push that carries focus to a
-    // neighbor continues into the parked cursor and reaches MY edge in the
-    // same direction; reclaiming there snaps focus straight back (oscillation).
-    private NeighborSide _reclaimGuardSide = (NeighborSide)(-1);
-    private long _reclaimGuardUntil; // UTC ms
+    // v2.6.29 (MWB alignment): the post-handoff physical-override reclaim
+    // (and its v2.6.2 reclaim guard) is REMOVED. The driven machine's hidden
+    // cursor tracks the physical hand; ordinary movement drifts it to a
+    // desktop edge and fired a spurious TakeBackFocusLocked — focus stole
+    // itself back and ping-ponged the grid ("you stole my mouse on both
+    // computers again"). MWB has NO such mechanism: control is purely
+    // cursor-position-based, and the ways back are hotkeys (Win+L /
+    // Ctrl+Alt+F#), the chain path, and the driver-silence watchdog. The 6 s
+    // guard only delayed the oscillation; removing the mechanism ends it.
 
     // v2.6.10: post-landing grant-back window (the bounce fix). After I take
     // focus via a grant, I refuse to hand focus straight back to that same
@@ -413,58 +417,10 @@ public sealed class Session : IInputSink
         SendMouse(target, (int)ev, wheelData, 0, 0);
     }
 
-    /// <summary>Physical-mouse override: called from the mouse hook for every
-    /// local move while DRIVEN (moves pass through the hook, so the hidden
-    /// parked cursor tracks the physical mouse). When the local user pushes
-    /// the cursor to a desktop edge, focus is reclaimed — the main system
-    /// mouse ALWAYS overrides remote/virtual control. Returns true when the
-    /// move reclaimed focus.</summary>
-    public bool OnDrivenMouseMove(int x, int y)
-    {
-        lock (_stateLock)
-        {
-            if (_controlledBy == 0 || _allMode) return false;
-            Native.RECT d = Native.GetVirtualDesktopBounds();
-            // Phantom-position guard: a real cursor can never sit outside the
-            // desktop rect. Out-of-range coords here are drifted parked-cursor /
-            // forwarded-delta tracking samples, not a genuine edge push --
-            // reclaiming on them bounced focus straight back a half-second after
-            // every handoff (the dead-space / bounce-back-to-center bug). Only an
-            // in-bounds edge position may reclaim.
-            // v2.6.17b: the rect is EXCLUSIVE on right/bottom (rightmost pixel =
-            // d.right-1, cf. SelfTestTriggerHandoff / ArmHysteresisForLanding),
-            // so the first guard used x > d.right and let boundary artifacts at
-            // exactly (d.right, y) / (x, d.bottom) -- observed live as (1920,258)
-            // and (1348,1080) -- through. They reclaimed ~4 s after every
-            // handoff, stole focus back, and unpark showed the idle parked
-            // cursor at desktop center ("jump to center"). Reject >= instead:
-            // the inclusive truth is left..right-1, top..bottom-1.
-            if (x < d.left || x >= d.right || y < d.top || y >= d.bottom) return false;
-            bool atEdge = x <= d.left + 1 || x >= d.right - 1 || y <= d.top + 1 || y >= d.bottom - 1;
-            if (!atEdge) return false;
-            // v2.6.2 reclaim guard: hold the physical-override reclaim off for
-            // 6 s (v2.6.17b; was 3 s -- too short for slow hand sweeps) on the
-            // side focus just exited, so the same push that carried focus away
-            // ("cursor goes part way, then snaps home", in a loop) doesn't
-            // instantly re-reclaim. Any OTHER edge reclaims immediately.
-            NeighborSide edgeSide =
-                x >= d.right - 1 ? NeighborSide.Right :
-                x <= d.left + 1 ? NeighborSide.Left :
-                y >= d.bottom - 1 ? NeighborSide.Down :
-                NeighborSide.Up;
-            long nowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-            if (edgeSide == _reclaimGuardSide && nowMs < _reclaimGuardUntil) return false;
-            TakeBackFocusLocked($"local mouse override: focus reclaimed at desktop edge ({x},{y})");
-            // The reclaimed cursor sits ON the edge: arm hysteresis so the
-            // re-armed Owner-mode edge detection doesn't instantly hand off.
-            ArmHysteresisForLanding(x, y);
-            return true;
-        }
-    }
-
     /// <summary>Drop the driven state and take focus back: yield the old
-    /// target (it parks its now-stale cursor), unpark locally, and release any
-    /// stuck injected buttons. Caller holds _stateLock.</summary>
+    /// target (it releases stranded injected input; its cursor stays visible —
+    /// v2.6.29: a free machine is never blanked), unpark locally, and release
+    /// any stuck injected buttons. Caller holds _stateLock.</summary>
     private void TakeBackFocusLocked(string reason)
     {
         uint old = _controlledBy;
@@ -740,9 +696,12 @@ public sealed class Session : IInputSink
             Native.RECT vd = Native.GetVirtualDesktopBounds();
             int normX = (int)((long)(landX - vd.left) * 65535 / Math.Max(1, vd.right - vd.left));
             int normY = (int)((long)(landY - vd.top) * 65535 / Math.Max(1, vd.bottom - vd.top));
-            // v2.6.2: a machine that parked earlier (Yield / relay park) still
-            // has its cursor HIDDEN — unpark before landing or focus arrives
-            // on an invisible cursor ("cursor gone / visible on two screens").
+            // v2.6.2: a machine that parked earlier still has its cursor
+            // HIDDEN — unpark before landing or focus arrives on an invisible
+            // cursor ("cursor gone / visible on two screens"). v2.6.29: Yield
+            // and relay no longer park, but a leftover park (old-version
+            // state or a desync) must still be cleaned — UnparkCursorLocked
+            // is now a force-restore (lockout safety net).
             UnparkCursorLocked();
             // v2.6.26: clean button/modifier state on the machine GAINING focus.
             // A handoff can strand a button half-held (down landed natively on the
@@ -819,9 +778,14 @@ public sealed class Session : IInputSink
             if (_relayParking)
             {
                 // Chaining case: my grant was accepted by the next machine;
-                // my own cursor is now stale — park it.
+                // my own cursor is now stale but I am FREE again. v2.6.29
+                // (MWB alignment): MWB never blanks a machine that is not
+                // driven — the old park here blanked the middle machine's
+                // real cursor (session-wide SetSystemCursor blanking) with no
+                // path back: the cursor-theft/lockout bug. Release stranded
+                // injected input and stay visible.
                 _relayParking = false;
-                ParkCursorLocked();
+                Injector.ReleaseAll();
             }
             else
             {
@@ -830,7 +794,7 @@ public sealed class Session : IInputSink
                 _lastForwardX = -1; // re-seed delta base
                 ParkCursorLocked();
             }
-            Log(_controlledBy != 0 ? $"now driven by {_controlledBy}" : "relay parked");
+            Log(_controlledBy != 0 ? $"now driven by {_controlledBy}" : "relay: focus passed onward; cursor stays visible");
             StatusChanged?.Invoke();
         }
     }
@@ -855,12 +819,19 @@ public sealed class Session : IInputSink
 
     private void HandleYield(Packet p)
     {
-        // "You are no longer my input target; park your cursor."
+        // "You are no longer my input target." v2.6.29 (MWB alignment): the
+        // recipient is always a FREE machine (it just stopped driving the
+        // yielder), and MWB never blanks a machine that is not driven. The
+        // old ParkCursorLocked here blanked a usable cursor with no path back
+        // (Win+L early-returns while not driven, and nothing else unparks a
+        // free parked machine except a future grant) — the runtime
+        // cursor-theft/lockout bug. Keep only the stranded-input cleanup:
+        // this machine may have injected the yielder's last input and never
+        // received its button-up.
         lock (_stateLock)
         {
-            ParkCursorLocked();
             Injector.ReleaseAll();
-            Log($"yielded by {p.Src}; cursor parked");
+            Log($"yielded by {p.Src}; released stranded input (cursor stays visible)");
             StatusChanged?.Invoke();
         }
     }
@@ -1220,7 +1191,7 @@ public sealed class Session : IInputSink
         if (!_inputControlEnabled) return; // v2.6.5 kill switch: no handoffs out
         if (_lockTarget != 0) return; // focus locked grid-wide: no handoffs in or out
         long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-        if (now - _lastHandoffMs < 120) return; // debounce (v2.6.12: 250->120ms — snappier re-crossings; flat grant-back window + reclaim guard cover the rest)
+        if (now - _lastHandoffMs < 120) return; // debounce (v2.6.12: 250->120ms — snappier re-crossings; flat grant-back window + landing hysteresis cover the rest)
 
         Native.RECT d = Native.GetVirtualDesktopBounds();
         // v2.6.2: direction-aware edge resolution (pure helper, self-tested).
@@ -1320,14 +1291,12 @@ public sealed class Session : IInputSink
         _suppressSide = s;
         _suppressAnchorX = x;
         _suppressAnchorY = y;
-        _reclaimGuardSide = s;
-        // v2.6.17b: 3 s -> 6 s. Observed tail-crossing reclaims (the hand keeps
-        // moving the source machine after the crossing; the hidden tracked
-        // cursor drifts into MY edge) landed ~3.6 s after the handoff -- just
-        // past the old guard -- stealing focus back and yanking the cursor.
-        _reclaimGuardUntil = now + 6000;
+        // v2.6.29: reclaim-guard arming removed together with the
+        // physical-override reclaim it guarded (the drift that tripped it no
+        // longer exists — see the field notes above).
 
-        // If I'm currently driven by someone, they must stop (and park).
+        // If I'm currently driven by someone, they must stop (v2.6.29: their
+        // cursor stays visible — a free machine is never blanked).
         if (_controlledBy != 0)
             TrySend(Packet.Create(PacketType.Yield, _cfg.MachineId, _controlledBy), _controlledBy);
 
@@ -1416,11 +1385,8 @@ public sealed class Session : IInputSink
             _suppressSide = side;
             _suppressAnchorX = pt.x;
             _suppressAnchorY = pt.y;
-            _reclaimGuardSide = side;
-            // v2.6.19: 3 s -> 6 s — consistency with TryEdgeHandoff (v2.6.18):
-            // tail-crossing drift (the hand keeps moving the source machine)
-            // applies to chained handoffs too; observed live at +3.6 s.
-            _reclaimGuardUntil = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond + 6000;
+            // v2.6.29: reclaim-guard arming removed together with the
+            // physical-override reclaim it guarded (see field notes above).
             // v2.6.11: the grant-back window must guard the chain path too —
             // the .109 ping-pong rode "chained edge handoff: granting focus
             // onward" straight past the TryEdgeHandoff-only guard.
@@ -1803,7 +1769,16 @@ public sealed class Session : IInputSink
             lock (_stateLock)
             {
                 if (_cursorParked && _inputControlEnabled)
-                    InputHooks.EnsureCursorHidden();
+                {
+                    // v2.6.29 lockout safety net: a FREE machine must never sit
+                    // with a blanked cursor. Every park path now pairs the park
+                    // with a driven state; if the flag ever sticks true while
+                    // free (desync), force-restore instead of re-hiding forever.
+                    if (_controlledBy == 0 && !_allMode)
+                        UnparkCursorLocked();
+                    else
+                        InputHooks.EnsureCursorHidden();
+                }
             }
         }
         catch { /* enforcement must never break the session */ }
@@ -1819,14 +1794,18 @@ public sealed class Session : IInputSink
         // landed natively (Owner) whose up arrives AFTER we became Driven is
         // forwarded instead of released locally — a stuck button that paints
         // context menus / drags everywhere ("right-clicks at the edge"). The
-        // mirror case (remote down, local up) is covered by the Yield/reclaim
-        // ReleaseAll paths.
+        // mirror case (remote down, local up) is covered by the Yield /
+        // take-back / grant ReleaseAll paths (v2.6.29: Yield no longer parks
+        // the recipient — a free machine keeps its cursor visible).
         Injector.ReleaseAll();
     }
 
     private void UnparkCursorLocked()
     {
-        if (!_cursorParked) return;
+        // v2.6.29: force-restore even when the flag says "not parked". A
+        // desynced _cursorParked=false over a blanked cursor was the runtime
+        // cursor-lockout (v2.6.26 mitigated app start/stop only). The restore
+        // is idempotent: re-arm the system cursors + show the counter.
         _cursorParked = false;
         InputHooks.UnparkCursor();
         if (Native.GetCursorPos(out Native.POINT pt))
@@ -1892,13 +1871,6 @@ public sealed class Session : IInputSink
             TryEdgeHandoff(x, y, x, y);
             return _pendingGrantTarget != 0;
         }
-    }
-
-    /// <summary>Self-test: expire the post-handoff reclaim guard early
-    /// (v2.6.2) so the guard's time-boxed nature can be asserted.</summary>
-    public void SelfTestExpireReclaimGuard()
-    {
-        lock (_stateLock) { _reclaimGuardUntil = 0; _reclaimGuardSide = (NeighborSide)(-1); }
     }
 
     /// <summary>Self-test: inject a synthetic relative mouse move as if the

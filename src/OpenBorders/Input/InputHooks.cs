@@ -31,14 +31,6 @@ public interface IInputSink
     /// coordinates (ALL mode).</summary>
     void OnMouseEventForward(MouseEvents ev, int wheelData, int cursorX, int cursorY);
 
-    /// <summary>A local physical mouse MOVE while this machine is DRIVEN.
-    /// Moves pass through the hook (the hidden parked cursor follows the
-    /// physical mouse so deltas stay real); the session reclaims focus when
-    /// the cursor reaches a desktop edge — the physical mouse ALWAYS
-    /// overrides remote control. Returns true when focus was reclaimed and
-    /// the event should pass through natively.</summary>
-    bool OnDrivenMouseMove(int x, int y);
-
     /// <summary>A local key event to forward to the focus owner (or broadcast).</summary>
     void OnKeyEventForward(ushort vk, ushort scan, byte keyFlags);
 
@@ -169,12 +161,14 @@ public static class InputHooks
                 // old blanket suppression froze the cursor at the park point:
                 // every delta computed to zero and the driven machine's mouse
                 // moved nothing on the peer — the 2026-12-31 "cursor stuck in
-                // place, local mouse dead" trap.) If the session reclaims
-                // focus at a desktop edge (physical override), the move also
-                // passes through natively; OnMouseEventForward is a no-op then.
+                // place, local mouse dead" trap.) v2.6.29 (MWB alignment):
+                // there is NO physical-override reclaim here anymore — the
+                // driven machine's hidden cursor drifting to a desktop edge
+                // must never flip focus (it ping-ponged the grid). Moves are
+                // forwarded and nothing else; control returns via hotkeys,
+                // the chain path, or the driver-silence watchdog.
                 if (wm == 0x200)
                 {
-                    _sink.OnDrivenMouseMove(info.pt.x, info.pt.y);
                     _sink.OnMouseEventForward(MouseEvents.Move, 0, info.pt.x, info.pt.y);
                     return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
                 }

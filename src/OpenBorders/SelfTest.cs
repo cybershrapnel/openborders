@@ -1706,11 +1706,14 @@ public static class SelfTest
                 failures.AddRange(step24.Select(s => "step24: " + s));
             }
 
-            // ---- step25: physical-mouse override + driver-silence watchdog
-            // (the 2026-12-31 trap: a driven machine's mouse was suppressed
-            // with a dead or stuck driver and there was no escape). Covers
-            // move-delta forwarding regression, desktop-edge reclaim while
-            // driven, and stale-driver auto-reclaim.
+            // ---- step25: driven-mode forwarding + yield-never-parks +
+            // driver-silence watchdog. The 2026-12-31 trap: a driven machine's
+            // mouse was suppressed with a dead or stuck driver and there was
+            // no escape. v2.6.29 (MWB alignment): the physical-override edge
+            // reclaim is REMOVED — a driven machine's hidden cursor drifting
+            // to a desktop edge must never flip focus (it ping-ponged the
+            // grid). Control returns via hotkeys (SelfTestTakeBack), the
+            // chain path, and the driver-silence watchdog (covered below).
             {
                 List<string> step25 = new();
                 try
@@ -1741,23 +1744,23 @@ public static class SelfTest
                     if (moves < 2) step25.Add($"forwarded moves lost ({moves}/2)");
                     else if (lastPA != 5 || lastPB != 7) step25.Add($"delta mismatch: got ({lastPA},{lastPB}), expected (5,7)");
 
-                    // 3. Physical override: a mid-desktop move does NOT reclaim...
-                    Native.RECT vd = Native.GetVirtualDesktopBounds();
-                    int midX = (vd.left + vd.right) / 2, midY = (vd.top + vd.bottom) / 2;
-                    if (sa.OnDrivenMouseMove(midX, midY)) step25.Add("mid-desktop move reclaimed focus (should not)");
-                    // ...v2.6.2: the edge focus just exited is reclaim-GUARDED
-                    // for 3 s - the same push that carried focus away must not
-                    // snap it straight back (the boundary oscillation).
-                    bool guarded = sa.OnDrivenMouseMove(vd.right - 1, midY);
-                    if (guarded) step25.Add("exit-side reclaim fired during the guard window (should not)");
-                    if (sa.ControlledBy != 2) step25.Add($"guard-window move changed focus state (driven={sa.ControlledBy}, expected 2)");
-                    // ...any OTHER edge still reclaims immediately.
-                    bool reclaimed = sa.OnDrivenMouseMove(midX, vd.bottom - 1);
-                    if (!reclaimed) step25.Add("desktop-edge move did not reclaim focus");
-                    if (!PumpUntil(() => sa.ControlledBy == 0 && !sa.IsCursorParked, 2_000)) step25.Add("A not free/unparked after reclaim");
-                    if (sa.FocusMode != FocusMode.Owner) step25.Add($"focus mode after reclaim: {sa.FocusMode}, expected Owner");
-                    if (!PumpUntil(() => sb.IsCursorParked, 2_000)) step25.Add("B did not park on Yield");
-                    if (sa.OnDrivenMouseMove(midX, midY)) step25.Add("reclaim fired while already free");
+                    // v2.6.29: the forwarded moves must NOT flip focus — there
+                    // is no local reclaim path anymore (the drift reclaim
+                    // ping-ponged the grid; MWB never reclaims on the driven
+                    // machine's cursor position).
+                    if (sa.ControlledBy != 2) step25.Add($"forwarded moves flipped focus (driven={sa.ControlledBy}, expected 2) — the drift-reclaim is back");
+
+                    // 3. v2.6.29 lockout regression: Yield must NOT park the
+                    //    recipient's cursor. A takes focus back (sends Yield
+                    //    to B); B is FREE — its cursor must stay visible. The
+                    //    old park blanked a usable cursor with no path back
+                    //    (Win+L early-returns while not driven) — the
+                    //    cursor-theft/lockout bug.
+                    bool took = sa.SelfTestTakeBack();
+                    if (!took) step25.Add("take-back while driven failed");
+                    if (!PumpUntil(() => sa.ControlledBy == 0 && !sa.IsCursorParked, 2_000)) step25.Add("A not free/unparked after take-back");
+                    if (sa.FocusMode != FocusMode.Owner) step25.Add($"focus mode after take-back: {sa.FocusMode}, expected Owner");
+                    if (sb.IsCursorParked) step25.Add("B parked on Yield — a FREE machine must never blank its cursor (lockout regression)");
 
                     // 4. Stale-driver watchdog: fresh rx => no reclaim; 11 s
                     //    silent => reclaimed (by the manual check or the timer).
@@ -1772,19 +1775,6 @@ public static class SelfTest
                         bool freed = manual || PumpUntil(() => sa.ControlledBy == 0, 1_500);
                         if (!freed) step25.Add("stale driver (11 s silent) was not reclaimed");
                     }
-
-                    // 5. v2.6.2: the guard is time-boxed - expire it and the
-                    // exit-side edge reclaims normally again.
-                    sa.SelfTestTriggerHandoff(NeighborSide.Right);
-                    driven = PumpUntil(() => sa.ControlledBy == 2, 5_000);
-                    if (!driven) step25.Add("third handoff failed (guard expiry setup)");
-                    else
-                    {
-                        sa.SelfTestExpireReclaimGuard();
-                        bool reclaimed2 = sa.OnDrivenMouseMove(vd.right - 1, midY);
-                        if (!reclaimed2) step25.Add("exit-side reclaim still blocked after guard expiry");
-                        if (!PumpUntil(() => sa.ControlledBy == 0, 2_000)) step25.Add("A not free after expired-guard reclaim");
-                    }
                 }
                 catch (Exception ex) { step25.Add("exception: " + ex.Message); }
                 finally
@@ -1793,7 +1783,7 @@ public static class SelfTest
                     try { if (sb.ControlledBy != 0) sb.SelfTestTakeBack(); } catch { }
                 }
                 Console.WriteLine((step25.Count == 0 ? "PASS" : "FAIL")
-                    + "  step25: physical-mouse override (desktop-edge reclaim) + driver-silence watchdog + move-delta regression");
+                    + "  step25: driven-mode forwarding (no drift-reclaim) + yield-never-parks + driver-silence watchdog");
                 foreach (string s in step25) Console.WriteLine("      - " + s);
                 failures.AddRange(step25.Select(s => "step25: " + s));
             }
